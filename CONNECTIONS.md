@@ -2,14 +2,16 @@
 
 ## Project Summary
 
-A **battery-powered, low-power e-paper thermometer** with optional hygrometer display using a Seeed Studio XIAO ESP32S3 microcontroller. The device sleeps at ~14 µA between measurements, taking readings every 15 minutes and toggling between temperature and humidity displays via a button press.
+A **battery-powered e-paper trend clock, thermometer, and hygrometer** using a Seeed Studio XIAO ESP32S3. The 2.9-inch display shows local date/time, the selected temperature or humidity reading, battery level, and a six-hour trend graph. It wakes every five minutes and returns to deep sleep between readings.
 
 ### Key Features
 - ✅ Ultra-low power (~14 µA in deep sleep)
-- ✅ 15-minute sampling intervals
-- ✅ Button-toggle between temperature and humidity modes
-- ✅ Dual-scale temperature display (°F and °C)
-- ✅ Persistent display mode via RTC memory
+- ✅ Five-minute sampling aligned to clock boundaries when time is synchronized
+- ✅ NTP clock synchronization over configured Wi-Fi
+- ✅ Button-toggle between temperature and humidity trend views
+- ✅ Configurable Celsius/Fahrenheit units and timezone
+- ✅ Six-hour trend history retained in ESP32 RTC memory across deep sleep
+- ✅ Wi-Fi setup portal for credentials and regional settings
 - ✅ Estimated 2-3 year battery life on 3000 mAh LiPo
 
 ---
@@ -24,6 +26,10 @@ A **battery-powered, low-power e-paper thermometer** with optional hygrometer di
 | **Display** | WeAct 2.9" red/black/white e-Paper 296×128 | SPI | 1 |
 | **Button** | Momentary Switch | GPIO (RTC) | 1 |
 | **Power** | 3.7V LiPo Battery | — | 1 |
+
+The current firmware uses the ESP32's internal clock and NTP synchronization.
+An external RTC module is planned, but is not installed or wired in this
+version.
 
 ---
 
@@ -102,6 +108,26 @@ to D0. The divider continuously draws current, depending on resistor values.
 
 ---
 
+## Wi-Fi, Time, and Button Setup
+
+No additional radio hardware is required; Wi-Fi is built into the XIAO
+ESP32S3. On first startup, or after holding the D9 button for at least 2.5
+seconds, the firmware starts the open `Thermometer-Setup` access point. Connect
+to it and open `http://192.168.4.1` to save the Wi-Fi SSID/password, temperature
+units, and POSIX timezone. The device restarts after saving.
+
+During normal operation, Wi-Fi is used to synchronize the ESP32 clock with
+`pool.ntp.org` or `time.nist.gov` on cold boot, if the clock is invalid, and
+every six hours. Wi-Fi is then turned off. When synchronized, readings are
+scheduled on five-minute clock boundaries. If synchronization fails, the
+display reports `NO TIME SYNC` and the firmware still wakes on a five-minute
+timer.
+
+The external RTC module planned for a future revision has no assigned pins in
+this wiring guide; do not connect one based on this document.
+
+---
+
 ## Wiring Summary Table
 
 | Component | Pin Name | XIAO GPIO | Function |
@@ -148,39 +174,16 @@ Battery (3.7V LiPo):
 
 ---
 
-## Display Modes
+## Display and Button Operation
 
-### **Temperature Mode (Default)**
-```
-┌─────────────────────┐
-│     TEMPERATURE     │
-│   F              C  │
-│  120 ─    │         │
-│  100 ─    │    ─ 40 │
-│   80 ─    │         │
-│   60 ─   ▓▓▓   ─ 20 │
-│   40 ─   ▓▓▓        │
-│   20 ─   ▓▓▓   ─  0 │
-│    0 ─   ▓▓▓        │
-└─────────────────────┘
- Left: °F        Right: °C
- (Celsius ticks shown approximately)
-```
+The landscape display has the date and 24-hour clock at left, along with the
+battery indicator, selected sensor reading, trend arrow, and secondary
+measurement. At right, a red line graph shows up to six hours of the selected
+measurement, with low/high and roughly one-hour change values.
 
-### **Humidity Mode (Button Toggle)**
-```
-┌─────────────────────┐
-│      HUMIDITY       │
-│   %              %  │
-│  100 ─    │    ─ 100│
-│           │         │
-│   60 ─    │    ─  60│
-│   40 ─   ▓▓▓   ─  40│
-│          ▓▓▓        │
-│    0 ─   ▓▓▓   ─   0│
-└─────────────────────┘
-  Red bar shows humidity
-```
+A short press of the D9-to-GND button toggles between temperature and humidity
+views. Hold it for at least 2.5 seconds to launch the Wi-Fi setup access point.
+The firmware retains the selected view and trend samples through deep sleep.
 
 ---
 
@@ -188,9 +191,9 @@ Battery (3.7V LiPo):
 
 | State | Current | Duration |
 |-------|---------|----------|
-| Deep Sleep (RTC only) | ~14 µA | 15 minutes |
+| Deep Sleep (RTC only) | ~14 µA | 5 minutes |
 | Active (read + display) | ~80 mA | ~15 seconds |
-| **Average** | ~20 µA | — |
+| **Average (5 min cycle)** | ~20 µA | — |
 
 **Battery Life Estimate (3000 mAh LiPo):**
 - Theoretical: 3000 mAh / 20 µA ≈ 150,000 hours ≈ 17 years
@@ -204,8 +207,13 @@ Battery (3.7V LiPo):
 Boot/Wake
     ↓
 Check Wake Cause
-    ├─ GPIO8 Button (EXT0) → Toggle showHumidity flag
-    └─ Timer (15 min) → Keep current mode
+    ├─ GPIO8 short press → Toggle temperature/humidity view
+    ├─ GPIO8 hold ≥2.5 s → Start setup access point
+    └─ Timer (5 min) → Add sensor sample and update display
+    ↓
+Load Wi-Fi, units, and timezone from NVS
+    ↓
+Sync clock with NTP when needed
     ↓
 Initialize I2C + SPI
     ↓
@@ -213,20 +221,23 @@ Read SHT40 Sensor
     ├─ Temperature (°C)
     └─ Humidity (% RH)
     ↓
-Render Display
-    ├─ If showHumidity = true  → Humidity mode
-    └─ If showHumidity = false → Temperature mode
+Append to six-hour RTC-memory trend history
+    ↓
+Render date/time, readings, battery, and trend graph
     ↓
 E-Paper Hibernation
     ↓
 Configure RTC GPIO + Deep Sleep
     ├─ GPIO8 wake on button press
-    └─ Timer wake every 15 minutes
+    └─ Timer wake every 5 minutes (clock-aligned when synchronized)
     ↓
 esp_deep_sleep_start()
     ↓
 [Repeat cycle]
 ```
+
+History samples are added after valid sensor reads on timer wakes and cold
+boots. Short button toggles do not add duplicate samples once history exists.
 
 ---
 
@@ -253,7 +264,7 @@ esp_deep_sleep_start()
 2. **I2C Pull-ups**: SHT40 bus may need 4.7kΩ pull-up resistors if sensor doesn't work
 3. **Display Orientation**: `setRotation(0)` uses portrait orientation with the connector at the bottom; use `setRotation(2)` for the opposite orientation
 4. **Enclosure**: Design around 296×128 display dimensions (68.5mm × 29mm)
-5. **Antenna Clearance**: Keep WiFi antenna area free (not applicable here—no WiFi)
+5. **Antenna Clearance**: Keep the XIAO ESP32S3 Wi-Fi antenna area clear for NTP synchronization and setup access point operation
 
 ---
 
