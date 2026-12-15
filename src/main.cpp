@@ -18,6 +18,10 @@
 #include <driver/rtc_io.h>
 #include "board_config.h"
 
+#ifndef DISPLAY_PORTRAIT
+#define DISPLAY_PORTRAIT 0
+#endif
+
 // RTC-persisted state across deep sleep
 RTC_DATA_ATTR bool showHumidity = false;
 RTC_DATA_ATTR float tempHistoryC[TREND_SAMPLES];
@@ -84,7 +88,7 @@ void setup()
   // Check wake cause
   uint32_t wakeup_causes = esp_sleep_get_wakeup_causes();
   bool buttonWake = wakeup_causes & (1UL << ESP_SLEEP_WAKEUP_EXT0);
-  bool timerWake  = wakeup_causes & (1UL << ESP_SLEEP_WAKEUP_TIMER);
+  bool timerWake = wakeup_causes & (1UL << ESP_SLEEP_WAKEUP_TIMER);
 
   // Measure button duration immediately on button wake or cold boot
   ButtonAction btnAction = ButtonAction::NONE;
@@ -95,9 +99,9 @@ void setup()
 
   // Load saved Wi-Fi, Units & Timezone settings from NVS
   prefs.begin("thermo_cfg", true);
-  String ssid   = prefs.getString("ssid", "");
-  String pass   = prefs.getString("pass", "");
-  String tz     = prefs.getString("tz", DEFAULT_TZ_INFO);
+  String ssid = prefs.getString("ssid", "");
+  String pass = prefs.getString("pass", "");
+  String tz = prefs.getString("tz", DEFAULT_TZ_INFO);
   useFahrenheit = prefs.getBool("useF", false);
   prefs.end();
 
@@ -163,7 +167,7 @@ void setup()
 
     SPI.begin(SPI_CLK_PIN, -1, SPI_DIN_PIN, SPI_CS_PIN);
     display.init(115200, true, 2, false);
-    display.setRotation(1); // Landscape: 296 x 128
+    display.setRotation(DISPLAY_PORTRAIT ? 0 : 1);
     drawDashboard(tempC, humidity, batteryPercent, timeinfo);
     display.hibernate();
   }
@@ -216,7 +220,7 @@ float formatTempUnit(float tempC)
 void pushHistorySample(float tempC, float humidity)
 {
   tempHistoryC[historyHead] = tempC;
-  humHistory[historyHead]   = humidity;
+  humHistory[historyHead] = humidity;
   historyHead = (historyHead + 1) % TREND_SAMPLES;
   if (historyCount < TREND_SAMPLES)
   {
@@ -293,7 +297,7 @@ void showPortalScreen()
 {
   SPI.begin(SPI_CLK_PIN, -1, SPI_DIN_PIN, SPI_CS_PIN);
   display.init(115200, true, 2, false);
-  display.setRotation(1);
+  display.setRotation(DISPLAY_PORTRAIT ? 0 : 1);
   display.setFullWindow();
   display.firstPage();
   do
@@ -331,14 +335,15 @@ void runConfigPortal()
 
   WebServer server(80);
 
-  auto handleRoot = [&]() {
+  auto handleRoot = [&]()
+  {
     prefs.begin("thermo_cfg", true);
     String curSsid = prefs.getString("ssid", "");
-    String curTz   = prefs.getString("tz", DEFAULT_TZ_INFO);
-    bool curUseF   = prefs.getBool("useF", false);
+    String curTz = prefs.getString("tz", DEFAULT_TZ_INFO);
+    bool curUseF = prefs.getBool("useF", false);
     prefs.end();
 
-String html = R"rawliteral(
+    String html = R"rawliteral(
 <!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Thermometer Setup</title>
 <style>
@@ -351,13 +356,16 @@ button{margin-top:18px;width:100%;padding:10px;background:#c62828;color:#fff;bor
 <h2>E-Paper Thermometer Setup</h2>
 <form method="POST" action="/save">
 <label>Wi-Fi SSID</label>
-<input name="ssid" required value=")rawliteral" + curSsid + R"rawliteral(">
+<input name="ssid" required value=")rawliteral" +
+                  curSsid + R"rawliteral(">
 <label>Wi-Fi Password (leave blank to keep existing)</label>
 <input name="pass" type="password">
 <label>Temperature Units</label>
 <select name="unit">
-<option value="C")rawliteral" + String(!curUseF ? " selected" : "") + R"rawliteral(>Celsius (°C)</option>
-<option value="F")rawliteral" + String(curUseF ? " selected" : "") + R"rawliteral(>Fahrenheit (°F)</option>
+<option value="C")rawliteral" +
+                  String(!curUseF ? " selected" : "") + R"rawliteral(>Celsius (°C)</option>
+<option value="F")rawliteral" +
+                  String(curUseF ? " selected" : "") + R"rawliteral(>Fahrenheit (°F)</option>
 </select>
 <label>Timezone Preset</label>
 <select id="tzPreset" onchange="document.getElementById('tz').value=this.value">
@@ -371,7 +379,8 @@ button{margin-top:18px;width:100%;padding:10px;background:#c62828;color:#fff;bor
 <option value="UTC0">UTC</option>
 </select>
 <label>POSIX Timezone String</label>
-<input id="tz" name="tz" required value=")rawliteral" + curTz + R"rawliteral(">
+<input id="tz" name="tz" required value=")rawliteral" +
+                  curTz + R"rawliteral(">
 <button type="submit">Save & Sync</button>
 </form></div></body></html>)rawliteral";
     server.send(200, "text/html; charset=utf-8", html);
@@ -380,7 +389,8 @@ button{margin-top:18px;width:100%;padding:10px;background:#c62828;color:#fff;bor
   server.on("/", HTTP_GET, handleRoot);
   server.onNotFound(handleRoot);
 
-  server.on("/save", HTTP_POST, [&]() {
+  server.on("/save", HTTP_POST, [&]()
+            {
     String newSsid = server.arg("ssid");
     String newPass = server.arg("pass");
     String newUnit = server.arg("unit");
@@ -400,8 +410,7 @@ button{margin-top:18px;width:100%;padding:10px;background:#c62828;color:#fff;bor
 
     server.send(200, "text/html", "<html><body><h2>Saved!</h2><p>Rebooting and syncing time...</p></body></html>");
     delay(1200);
-    ESP.restart();
-  });
+    ESP.restart(); });
 
   server.begin();
   while (true)
@@ -415,10 +424,13 @@ button{margin-top:18px;width:100%;padding:10px;background:#c62828;color:#fff;bor
 // ============================================================================
 // Landscape Dashboard Renderer (296 x 128)
 // ============================================================================
+// ============================================================================
+// Dashboard Renderer (Supports Landscape 296x128 & Portrait 128x296)
+// ============================================================================
 void drawDashboard(float tempC, float humidity, int batteryPercent, const struct tm &timeinfo)
 {
   const float currentVal = showHumidity ? humidity : formatTempUnit(tempC);
-  const char unitLetter  = showHumidity ? '%' : (useFahrenheit ? 'F' : 'C');
+  const char unitLetter = showHumidity ? '%' : (useFahrenheit ? 'F' : 'C');
 
   // Compute 6-hour min/max in active mode (Temp in °C/°F or Humidity in %)
   float minVal = currentVal;
@@ -426,8 +438,10 @@ void drawDashboard(float tempC, float humidity, int batteryPercent, const struct
   for (uint16_t i = 0; i < historyCount; ++i)
   {
     float v = getHistoryValue(i);
-    if (v < minVal) minVal = v;
-    if (v > maxVal) maxVal = v;
+    if (v < minVal)
+      minVal = v;
+    if (v > maxVal)
+      maxVal = v;
   }
 
   // Delta over the past 1 hour (12 samples) or oldest available sample
@@ -449,7 +463,8 @@ void drawDashboard(float tempC, float humidity, int batteryPercent, const struct
   if (timeValid)
   {
     strftime(dateBuf, sizeof(dateBuf), "%A, %b %d", &timeinfo);
-    for (char *p = dateBuf; *p; ++p) *p = toupper(*p);
+    for (char *p = dateBuf; *p; ++p)
+      *p = toupper(*p);
     strftime(timeBuf, sizeof(timeBuf), "%H:%M", &timeinfo);
   }
   else
@@ -458,53 +473,137 @@ void drawDashboard(float tempC, float humidity, int batteryPercent, const struct
     snprintf(timeBuf, sizeof(timeBuf), "--:--");
   }
 
+  // Common formatted strings
+  char batBuf[8];
+  if (batteryPercent < 0)
+    snprintf(batBuf, sizeof(batBuf), "--%%");
+  else
+    snprintf(batBuf, sizeof(batBuf), "%d%%", batteryPercent);
+
+  char valBuf[16];
+  if (currentVal >= 100.0f)
+    snprintf(valBuf, sizeof(valBuf), "%.0f", currentVal);
+  else
+    snprintf(valBuf, sizeof(valBuf), "%.1f", currentVal);
+
+  char subBuf[20];
+  if (showHumidity)
+    snprintf(subBuf, sizeof(subBuf), "TEMP %.1f%c", formatTempUnit(tempC), useFahrenheit ? 'F' : 'C');
+  else
+    snprintf(subBuf, sizeof(subBuf), "RH %.0f%%", humidity);
+
+  char axisMaxBuf[10], axisMinBuf[10];
+  snprintf(axisMaxBuf, sizeof(axisMaxBuf), "%d%c", yAxisMax, unitLetter);
+  snprintf(axisMinBuf, sizeof(axisMinBuf), "%d%c", yAxisMin, unitLetter);
+
+  char footerBuf[32];
+  snprintf(footerBuf, sizeof(footerBuf), "Lo %.1f / Hi %.1f", minVal, maxVal);
+
+  char deltaBuf[12];
+  snprintf(deltaBuf, sizeof(deltaBuf), "%+.1f", deltaVal);
+
   display.setFullWindow();
   display.firstPage();
   do
   {
     display.fillScreen(GxEPD_WHITE);
     display.setTextColor(GxEPD_BLACK);
-
-    // ------------------------------------------------------------------------
-    // LEFT PANE (x: 0..136)
-    // ------------------------------------------------------------------------
-    // 1. Day & Date header
-    display.setFont();
-    display.setTextSize(1);
     int16_t x1, y1;
     uint16_t w, h;
+
+#if DISPLAY_PORTRAIT
+    // ========================================================================
+    // PORTRAIT MODE (128 x 296): Panel 1 Top (y: 0..138), Panel 2 Bottom (y: 148..295)
+    // ========================================================================
+    const int16_t paneW = 128;
+
+    // --- TOP PANEL ---
+    display.setFont();
+    display.setTextSize(1);
+    display.getTextBounds(dateBuf, 0, 14, &x1, &y1, &w, &h);
+    display.setCursor(max(2, (paneW - (int)w) / 2), 12);
+    display.print(dateBuf);
+
+    display.setFont(&FreeSansBold18pt7b);
+    display.getTextBounds(timeBuf, 0, 60, &x1, &y1, &w, &h);
+    display.setCursor(max(2, (paneW - (int)w) / 2), 58);
+    display.print(timeBuf);
+
+    // Top-panel internal divider
+    display.drawFastHLine(6, 72, 116, GxEPD_BLACK);
+
+    // Battery Icon + Percentage
+    drawBatteryIcon(8, 82, batteryPercent);
+    display.setFont(&FreeSansBold9pt7b);
+    display.setCursor(4, 126);
+    display.print(batBuf);
+
+    // Current Value + Unit + Trend Arrow (with guaranteed clearance)
+    display.setFont(&FreeSansBold18pt7b);
+    display.setCursor(32, 110);
+    display.print(valBuf);
+
+    int16_t afterValX = display.getCursorX();
+    if (!showHumidity)
+    {
+      display.drawCircle(afterValX + 3, 88, 2, GxEPD_BLACK);
+      display.setFont(&FreeSansBold9pt7b);
+      display.setCursor(afterValX + 7, 98);
+      display.print(unitLetter);
+    }
+    else
+    {
+      display.setFont(&FreeSansBold9pt7b);
+      display.setCursor(afterValX + 3, 98);
+      display.print("%");
+    }
+
+    drawTrendArrow(afterValX + 6, 103, deltaVal);
+
+    // Secondary metric sub-label
+    display.setFont();
+    display.setTextSize(1);
+    display.setCursor(54, 120);
+    display.print(subBuf);
+
+    // Panel 1 / Panel 2 Separator
+    display.drawFastHLine(4, 140, 120, GxEPD_BLACK);
+
+    // --- BOTTOM PANEL (6h TREND) ---
+    const int16_t plotX0 = 6;
+    const int16_t plotY0 = 166;
+    const int16_t plotW = 92;
+    const int16_t plotH = 100;
+    const int16_t plotX1 = plotX0 + plotW;
+    const int16_t plotY1 = plotY0 + plotH;
+
+    display.setFont();
+    display.setTextSize(1);
+    display.setCursor(plotX0, 150);
+    display.print(showHumidity ? "6h RH TREND" : "6h TREND");
+
+#else
+    // ========================================================================
+    // LANDSCAPE MODE (296 x 128): Panel 1 Left (x: 0..136), Panel 2 Right (x: 146..295)
+    // ========================================================================
+    display.setFont();
+    display.setTextSize(1);
     display.getTextBounds(dateBuf, 0, 10, &x1, &y1, &w, &h);
     display.setCursor(max(4, (134 - (int)w) / 2), 8);
     display.print(dateBuf);
 
-    // 2. Large HH:MM Clock
     display.setFont(&FreeSansBold18pt7b);
     display.getTextBounds(timeBuf, 0, 56, &x1, &y1, &w, &h);
     display.setCursor(max(4, (134 - (int)w) / 2), 54);
     display.print(timeBuf);
 
-    // 3. Horizontal Divider
     display.drawFastHLine(8, 66, 120, GxEPD_BLACK);
 
-    // 4. Battery Icon + Percentage
     drawBatteryIcon(10, 74, batteryPercent);
     display.setFont(&FreeSansBold9pt7b);
-    char batBuf[8];
-    if (batteryPercent < 0) snprintf(batBuf, sizeof(batBuf), "--%%");
-    else snprintf(batBuf, sizeof(batBuf), "%d%%", batteryPercent);
     display.setCursor(4, 118);
     display.print(batBuf);
 
-    // 5. Current Reading (Temp or Humidity) + Unit + Trend Arrow (3px extra clearance)
-    char valBuf[16];
-    if (currentVal >= 100.0f)
-    {
-      snprintf(valBuf, sizeof(valBuf), "%.0f", currentVal);
-    }
-    else
-    {
-      snprintf(valBuf, sizeof(valBuf), "%.1f", currentVal);
-    }
     display.setFont(&FreeSansBold18pt7b);
     display.setCursor(36, 102);
     display.print(valBuf);
@@ -527,38 +626,27 @@ void drawDashboard(float tempC, float humidity, int batteryPercent, const struct
     int16_t afterUnitX = display.getCursorX();
     drawTrendArrow(max((int16_t)125, (int16_t)(afterUnitX + 5)), 82, deltaVal);
 
-    // Bottom-left sub-label: shows secondary metric (RH% when viewing Temp, or Temp when viewing RH%)
     display.setFont();
     display.setTextSize(1);
-    char subBuf[20];
-    if (showHumidity)
-    {
-      snprintf(subBuf, sizeof(subBuf), "TEMP %.1f%c", formatTempUnit(tempC), useFahrenheit ? 'F' : 'C');
-    }
-    else
-    {
-      snprintf(subBuf, sizeof(subBuf), "RH %.0f%%", humidity);
-    }
     display.setCursor(54, 112);
     display.print(subBuf);
 
-    // ------------------------------------------------------------------------
-    // RIGHT PANE (x: 140..295) - 6h Trend Graph in RED
-    // ------------------------------------------------------------------------
     const int16_t plotX0 = 146;
     const int16_t plotY0 = 22;
-    const int16_t plotW  = 112;
-    const int16_t plotH  = 84;
+    const int16_t plotW = 112;
+    const int16_t plotH = 84;
     const int16_t plotX1 = plotX0 + plotW;
     const int16_t plotY1 = plotY0 + plotH;
 
-    // Header
     display.setFont();
     display.setTextSize(1);
     display.setCursor(plotX0, 8);
     display.print(showHumidity ? "6h RH TREND" : "6h TREND");
+#endif
 
-    // Axes (Solid Left & Bottom)
+    // ========================================================================
+    // SHARED CHART RENDERER (Uses plotX0, plotY0, plotW, plotH)
+    // ========================================================================
     display.drawFastVLine(plotX0, plotY0, plotH + 1, GxEPD_BLACK);
     display.drawFastHLine(plotX0, plotY1, plotW + 1, GxEPD_BLACK);
 
@@ -575,9 +663,6 @@ void drawDashboard(float tempC, float humidity, int batteryPercent, const struct
     }
 
     // Y-Axis Max & Min Labels on Right
-    char axisMaxBuf[10], axisMinBuf[10];
-    snprintf(axisMaxBuf, sizeof(axisMaxBuf), "%d%c", yAxisMax, unitLetter);
-    snprintf(axisMinBuf, sizeof(axisMinBuf), "%d%c", yAxisMin, unitLetter);
     display.setCursor(plotX1 + 4, plotY0 - 3);
     display.print(axisMaxBuf);
     display.setCursor(plotX1 + 4, plotY1 - 6);
@@ -603,7 +688,6 @@ void drawDashboard(float tempC, float humidity, int batteryPercent, const struct
         prevX = px;
         prevY = py;
       }
-      // Red endpoint dot on latest reading
       display.fillCircle(prevX, prevY, 3, GxEPD_RED);
     }
     else if (historyCount == 1)
@@ -615,16 +699,24 @@ void drawDashboard(float tempC, float humidity, int batteryPercent, const struct
     }
 
     // Bottom Footer: Low / High & Delta
-    char footerBuf[32];
-    snprintf(footerBuf, sizeof(footerBuf), "Lo %.1f / Hi %.1f", minVal, maxVal);
+// Bottom Footer: Low / High on line 1, Red Trend Delta on line 2
+#if DISPLAY_PORTRAIT
+    display.setCursor(plotX0, 273);
+    display.print(footerBuf);
+
+    display.setTextColor(GxEPD_RED);
+    char trendFooterBuf[20];
+    snprintf(trendFooterBuf, sizeof(trendFooterBuf), "1h Trend: %+.1f%c", deltaVal, unitLetter);
+    display.setCursor(plotX0, 285);
+    display.print(trendFooterBuf);
+#else
     display.setCursor(plotX0, 114);
     display.print(footerBuf);
 
-    char deltaBuf[12];
-    snprintf(deltaBuf, sizeof(deltaBuf), "%+.1f", deltaVal);
     display.setTextColor(GxEPD_RED);
     display.setCursor(258, 114);
     display.print(deltaBuf);
+#endif
     display.setTextColor(GxEPD_BLACK);
 
   } while (display.nextPage());
@@ -680,7 +772,8 @@ void drawDashedLine(int16_t x0, int16_t y0, int16_t x1, int16_t y1, uint16_t col
     for (int16_t y = y0; y <= y1; y += 4)
     {
       display.drawPixel(x0, y, color);
-      if (y + 1 <= y1) display.drawPixel(x0, y + 1, color);
+      if (y + 1 <= y1)
+        display.drawPixel(x0, y + 1, color);
     }
   }
   else
@@ -688,7 +781,8 @@ void drawDashedLine(int16_t x0, int16_t y0, int16_t x1, int16_t y1, uint16_t col
     for (int16_t x = x0; x <= x1; x += 4)
     {
       display.drawPixel(x, y0, color);
-      if (x + 1 <= x1) display.drawPixel(x + 1, y0, color);
+      if (x + 1 <= x1)
+        display.drawPixel(x + 1, y0, color);
     }
   }
 }
@@ -716,7 +810,8 @@ void initSensor()
 
 bool readSensorData(float &tempC, float &humidity)
 {
-  if (!sensorOk || !sht4.read()) return false;
+  if (!sensorOk || !sht4.read())
+    return false;
   tempC = sht4.getTemperature();
   humidity = sht4.getHumidity();
   return true;
@@ -729,8 +824,10 @@ uint8_t lipoVoltsToPercent(float volts)
                                            3.78f, 3.80f, 3.84f, 3.86f, 3.89f, 3.92f, 3.98f, 4.05f};
   constexpr float percentTable[numPoints] = {0.0f, 1.8f, 3.3f, 5.0f, 10.0f, 20.0f, 25.0f, 30.0f,
                                              40.0f, 50.0f, 60.0f, 70.0f, 75.0f, 80.0f, 90.0f, 100.0f};
-  if (volts <= voltsTable[0]) return 0;
-  if (volts >= voltsTable[numPoints - 1]) return 100;
+  if (volts <= voltsTable[0])
+    return 0;
+  if (volts >= voltsTable[numPoints - 1])
+    return 100;
   for (uint8_t i = 0; i < numPoints - 1; ++i)
   {
     if (volts <= voltsTable[i + 1])
@@ -751,7 +848,8 @@ int readBatteryPercent()
   for (uint8_t i = 0; i < 8; ++i)
   {
     const int32_t sample = analogReadMilliVolts(BATTERY_ADC_PIN);
-    if (sample <= 0) return -1;
+    if (sample <= 0)
+      return -1;
     totalMillivolts += sample;
     delayMicroseconds(200);
   }

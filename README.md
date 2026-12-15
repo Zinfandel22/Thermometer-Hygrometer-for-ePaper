@@ -279,4 +279,4 @@ MIT License
 
 ## Author
 
-Dave WIlliams with Copilot
+Dave WIlliams with GEMINI
