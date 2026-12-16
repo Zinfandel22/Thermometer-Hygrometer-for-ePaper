@@ -42,10 +42,10 @@
 #define LONG_PRESS_MS 2500         // Hold >= 2.5s on D9 to trigger Wi-Fi setup AP
 
 // Timing & History Configuration
-#define WAKE_INTERVAL_SEC (5 * 60)          // 5-minute wake & display interval
-#define TREND_HOURS 6                       // 6-hour trend window
+#define WAKE_INTERVAL_SEC (5 * 60)              // 5-minute wake & display interval
+#define TREND_HOURS 6                           // 6-hour trend window
 #define TREND_SAMPLES ((TREND_HOURS * 3600) / WAKE_INTERVAL_SEC) // 72 samples
-#define NTP_SYNC_INTERVAL_SEC (6 * 3600)    // Re-sync NTP every 6 hours
+#define NTP_SYNC_INTERVAL_SEC (7UL * 24UL * 3600UL) // Re-sync NTP weekly (every 7 days)
 
 // Default POSIX Timezone (US Pacific - Gilroy, CA)
 #define DEFAULT_TZ_INFO "PST8PDT,M3.2.0,M11.1.0"

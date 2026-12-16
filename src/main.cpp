@@ -7,6 +7,7 @@
 #include <time.h>
 #include <sys/time.h>
 #include <SHT4x.h>
+#include <RTClib.h>
 #include <GxEPD2_3C.h>
 #include <Fonts/FreeSansBold9pt7b.h>
 #include <Fonts/FreeSansBold18pt7b.h>
@@ -32,13 +33,16 @@ RTC_DATA_ATTR time_t lastNtpSyncEpoch = 0;
 RTC_DATA_ATTR bool timeValid = false;
 
 bool sensorOk = false;
+bool rtcOk = false;
 bool useFahrenheit = false; // Loaded from NVS Preferences
+bool use12Hour = false;     // Loaded from NVS Preferences
 Preferences prefs;
 
-// WeAct 2.9" red/black/white e-paper (296x128 landscape when rotated)
+// WeAct 2.9" red/black/white e-paper (296x128 landscape / 128x296 portrait)
 GxEPD2_3C<GxEPD2_290_C90c, GxEPD2_290_C90c::HEIGHT> display(
     GxEPD2_290_C90c(SPI_CS_PIN, EPAPER_DC_PIN, EPAPER_RST_PIN, EPAPER_BUSY_PIN));
 SHT4x sht4;
+RTC_DS3231 rtc;
 
 enum class ButtonAction
 {
@@ -55,9 +59,12 @@ int readBatteryPercent();
 float formatTempUnit(float tempC);
 void pushHistorySample(float tempC, float humidity);
 float getHistoryValue(uint16_t chronologicalIndex);
+bool loadSystemTimeFromRTC(const String &tz, bool &needsNtpSync);
 bool syncTimeWithNTP(const String &ssid, const String &pass, const String &tz);
 void runConfigPortal();
 void showPortalScreen();
+void drawCenteredLine(const GFXfont *font, uint8_t textSize, uint16_t color,
+                      int16_t areaX, int16_t areaW, int16_t baselineY, const char *text);
 void drawDashboard(float tempC, float humidity, int batteryPercent, const struct tm &timeinfo);
 void drawBatteryIcon(int16_t x, int16_t y, int percent);
 void drawTrendArrow(int16_t x, int16_t y, float delta);
@@ -88,7 +95,7 @@ void setup()
   // Check wake cause
   uint32_t wakeup_causes = esp_sleep_get_wakeup_causes();
   bool buttonWake = wakeup_causes & (1UL << ESP_SLEEP_WAKEUP_EXT0);
-  bool timerWake = wakeup_causes & (1UL << ESP_SLEEP_WAKEUP_TIMER);
+  bool timerWake  = wakeup_causes & (1UL << ESP_SLEEP_WAKEUP_TIMER);
 
   // Measure button duration immediately on button wake or cold boot
   ButtonAction btnAction = ButtonAction::NONE;
@@ -97,18 +104,19 @@ void setup()
     btnAction = evaluateButtonPress();
   }
 
-  // Load saved Wi-Fi, Units & Timezone settings from NVS
+  // Load saved Wi-Fi, Units, Clock Format & Timezone settings from NVS
   prefs.begin("thermo_cfg", true);
-  String ssid = prefs.getString("ssid", "");
-  String pass = prefs.getString("pass", "");
-  String tz = prefs.getString("tz", DEFAULT_TZ_INFO);
+  String ssid   = prefs.getString("ssid", "");
+  String pass   = prefs.getString("pass", "");
+  String tz     = prefs.getString("tz", DEFAULT_TZ_INFO);
   useFahrenheit = prefs.getBool("useF", false);
+  use12Hour     = prefs.getBool("use12h", false);
   prefs.end();
 
   // Launch Wi-Fi Setup AP if unconfigured OR on D9 Long Press (>= 2.5s)
   if (ssid.isEmpty() || btnAction == ButtonAction::LONG_PRESS)
   {
-    Serial.println("Launching Wi-Fi, Units & Timezone setup portal...");
+    Serial.println("Launching Wi-Fi, Units, Clock & Timezone setup portal...");
     runConfigPortal(); // Saves settings and reboots
   }
 
@@ -128,24 +136,28 @@ void setup()
     Serial.println("Wake cause: Cold boot");
   }
 
-  // Apply saved timezone to internal RTC immediately
-  setenv("TZ", tz.c_str(), 1);
-  tzset();
+  // Initialize shared I2C bus once for DS3231 RTC and SHT40 sensor
+  Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN, I2C_FREQ);
+  rtcOk = rtc.begin(&Wire);
+  if (!rtcOk)
+  {
+    Serial.println("WARNING: DS3231 RTC not detected on I2C bus.");
+  }
 
-  // Sync NTP on cold boot, invalid clock, or every NTP_SYNC_INTERVAL_SEC
-  time_t nowEpoch;
-  time(&nowEpoch);
-  if (!timeValid || nowEpoch < 1700000000 || (nowEpoch - lastNtpSyncEpoch) >= NTP_SYNC_INTERVAL_SEC)
+  bool needsNtpSync = false;
+  loadSystemTimeFromRTC(tz, needsNtpSync);
+
+  if (needsNtpSync || !timeValid)
   {
     if (syncTimeWithNTP(ssid, pass, tz))
     {
-      time(&lastNtpSyncEpoch);
-      timeValid = true;
+      time_t syncedUtc;
+      time(&syncedUtc);
+      lastNtpSyncEpoch = syncedUtc;
     }
   }
 
   // Read SHT40 sensor
-  Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN, I2C_FREQ);
   initSensor();
 
   float tempC = 0.0f;
@@ -220,7 +232,7 @@ float formatTempUnit(float tempC)
 void pushHistorySample(float tempC, float humidity)
 {
   tempHistoryC[historyHead] = tempC;
-  humHistory[historyHead] = humidity;
+  humHistory[historyHead]   = humidity;
   historyHead = (historyHead + 1) % TREND_SAMPLES;
   if (historyCount < TREND_SAMPLES)
   {
@@ -242,8 +254,49 @@ float getHistoryValue(uint16_t chronologicalIndex)
 }
 
 // ============================================================================
-// Wi-Fi NTP Sync & Captive Portal Setup AP
+// DS3231 RTC Timekeeping & Periodic Wi-Fi NTP Sync
 // ============================================================================
+bool loadSystemTimeFromRTC(const String &tz, bool &needsNtpSync)
+{
+  needsNtpSync = false;
+  if (!rtcOk)
+  {
+    needsNtpSync = true;
+    return false;
+  }
+
+  if (rtc.lostPower())
+  {
+    Serial.println("DS3231 lostPower() flag set; scheduling NTP sync.");
+    needsNtpSync = true;
+  }
+
+  DateTime nowUtc = rtc.now();
+  if (nowUtc.year() < 2024)
+  {
+    needsNtpSync = true;
+    return false;
+  }
+
+  struct timeval tv;
+  tv.tv_sec = (time_t)nowUtc.unixtime();
+  tv.tv_usec = 0;
+  settimeofday(&tv, nullptr);
+
+  setenv("TZ", tz.c_str(), 1);
+  tzset();
+  timeValid = true;
+
+  time_t currentUtc;
+  time(&currentUtc);
+  if (lastNtpSyncEpoch == 0 || (currentUtc - lastNtpSyncEpoch) >= (time_t)NTP_SYNC_INTERVAL_SEC)
+  {
+    needsNtpSync = true;
+  }
+
+  return true;
+}
+
 bool syncTimeWithNTP(const String &ssid, const String &pass, const String &tz)
 {
   Serial.printf("Connecting to Wi-Fi '%s' for NTP sync...\n", ssid.c_str());
@@ -264,13 +317,14 @@ bool syncTimeWithNTP(const String &ssid, const String &pass, const String &tz)
     return false;
   }
 
-  configTzTime(tz.c_str(), "pool.ntp.org", "time.nist.gov");
+  // Fetch UTC from NTP so DS3231 stores a timezone-neutral UTC epoch
+  configTzTime("UTC0", "pool.ntp.org", "time.nist.gov");
 
-  struct tm timeinfo;
+  struct tm utcTm;
   bool synced = false;
   for (int i = 0; i < 20; ++i)
   {
-    if (getLocalTime(&timeinfo, 250) && timeinfo.tm_year >= (2024 - 1900))
+    if (getLocalTime(&utcTm, 250) && utcTm.tm_year >= (2024 - 1900))
     {
       synced = true;
       break;
@@ -279,18 +333,64 @@ bool syncTimeWithNTP(const String &ssid, const String &pass, const String &tz)
 
   if (synced)
   {
-    char buf[32];
-    strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S %Z", &timeinfo);
-    Serial.printf("NTP Synced: %s\n", buf);
+    setenv("TZ", "UTC0", 1);
+    tzset();
+    time_t utcEpoch = mktime(&utcTm);
+
+    if (rtcOk)
+    {
+      rtc.adjust(DateTime((uint32_t)utcEpoch));
+    }
+
+    struct timeval tv;
+    tv.tv_sec = utcEpoch;
+    tv.tv_usec = 0;
+    settimeofday(&tv, nullptr);
+
+    // Restore configured local POSIX timezone
+    setenv("TZ", tz.c_str(), 1);
+    tzset();
+    timeValid = true;
+
+    struct tm localTm;
+    getLocalTime(&localTm, 50);
+    char buf[40];
+    strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S %Z", &localTm);
+    Serial.printf("NTP Synced & RTC Updated: %s\n", buf);
   }
   else
   {
+    setenv("TZ", tz.c_str(), 1);
+    tzset();
     Serial.println("NTP sync timed out.");
   }
 
   WiFi.disconnect(true);
   WiFi.mode(WIFI_OFF);
   return synced;
+}
+
+// ============================================================================
+// Captive Portal Setup AP
+// ============================================================================
+void drawCenteredLine(const GFXfont *font, uint8_t textSize, uint16_t color,
+                      int16_t areaX, int16_t areaW, int16_t baselineY, const char *text)
+{
+  display.setFont(font);
+  display.setTextSize(textSize);
+  display.setTextColor(color);
+
+  int16_t x1, y1;
+  uint16_t w, h;
+  display.getTextBounds(text, 0, baselineY, &x1, &y1, &w, &h);
+
+  int16_t cx = areaX + (areaW - (int16_t)w) / 2 - x1;
+  if (cx < areaX + 2)
+  {
+    cx = areaX + 2;
+  }
+  display.setCursor(cx, baselineY);
+  display.print(text);
 }
 
 void showPortalScreen()
@@ -303,21 +403,35 @@ void showPortalScreen()
   do
   {
     display.fillScreen(GxEPD_WHITE);
-    display.setTextColor(GxEPD_BLACK);
-    display.setFont(&FreeSansBold9pt7b);
-    display.setCursor(16, 28);
-    display.print("Wi-Fi, Units & TZ Setup");
 
-    display.setFont(&FreeSans9pt7b);
-    display.setCursor(16, 56);
-    display.print("1. Join Wi-Fi AP:");
-    display.setTextColor(GxEPD_RED);
-    display.setCursor(28, 76);
-    display.print("Thermometer-Setup");
+#if DISPLAY_PORTRAIT
+    const int16_t w = 128;
 
-    display.setTextColor(GxEPD_BLACK);
-    display.setCursor(16, 102);
-    display.print("2. Open http://192.168.4.1");
+    drawCenteredLine(&FreeSansBold9pt7b, 1, GxEPD_BLACK, 0, w, 24, "WiFi SetUp");
+    drawCenteredLine(&FreeSansBold9pt7b, 1, GxEPD_BLACK, 0, w, 46, "Units & TZ");
+    display.drawFastHLine(12, 58, w - 24, GxEPD_BLACK);
+
+    drawCenteredLine(nullptr, 1, GxEPD_BLACK, 0, w, 74, "AP");
+    drawCenteredLine(&FreeSansBold9pt7b, 1, GxEPD_RED, 0, w, 96, "Thermometer");
+    drawCenteredLine(&FreeSansBold9pt7b, 1, GxEPD_RED, 0, w, 118, "-");
+    drawCenteredLine(&FreeSansBold9pt7b, 1, GxEPD_RED, 0, w, 140, "Setup");
+    display.drawFastHLine(12, 154, w - 24, GxEPD_BLACK);
+
+    drawCenteredLine(nullptr, 1, GxEPD_BLACK, 0, w, 172, "Access");
+    drawCenteredLine(&FreeSansBold9pt7b, 1, GxEPD_BLACK, 0, w, 194, "http://");
+    drawCenteredLine(&FreeSansBold9pt7b, 1, GxEPD_BLACK, 0, w, 216, "192.168.4.1");
+#else
+    const int16_t w = 296;
+
+    drawCenteredLine(&FreeSansBold9pt7b, 1, GxEPD_BLACK, 0, w, 26, "WiFi SetUp - Units & TZ");
+    display.drawFastHLine(24, 36, w - 48, GxEPD_BLACK);
+
+    drawCenteredLine(nullptr, 1, GxEPD_BLACK, 0, w, 50, "AP");
+    drawCenteredLine(&FreeSansBold9pt7b, 1, GxEPD_RED, 0, w, 70, "Thermometer-Setup");
+
+    drawCenteredLine(nullptr, 1, GxEPD_BLACK, 0, w, 90, "Access");
+    drawCenteredLine(&FreeSansBold9pt7b, 1, GxEPD_BLACK, 0, w, 112, "http://192.168.4.1");
+#endif
   } while (display.nextPage());
   display.hibernate();
 }
@@ -335,12 +449,12 @@ void runConfigPortal()
 
   WebServer server(80);
 
-  auto handleRoot = [&]()
-  {
+  auto handleRoot = [&]() {
     prefs.begin("thermo_cfg", true);
     String curSsid = prefs.getString("ssid", "");
-    String curTz = prefs.getString("tz", DEFAULT_TZ_INFO);
-    bool curUseF = prefs.getBool("useF", false);
+    String curTz   = prefs.getString("tz", DEFAULT_TZ_INFO);
+    bool curUseF   = prefs.getBool("useF", false);
+    bool curUse12h = prefs.getBool("use12h", false);
     prefs.end();
 
     String html = R"rawliteral(
@@ -356,16 +470,18 @@ button{margin-top:18px;width:100%;padding:10px;background:#c62828;color:#fff;bor
 <h2>E-Paper Thermometer Setup</h2>
 <form method="POST" action="/save">
 <label>Wi-Fi SSID</label>
-<input name="ssid" required value=")rawliteral" +
-                  curSsid + R"rawliteral(">
+<input name="ssid" required value=")rawliteral" + curSsid + R"rawliteral(">
 <label>Wi-Fi Password (leave blank to keep existing)</label>
 <input name="pass" type="password">
 <label>Temperature Units</label>
 <select name="unit">
-<option value="C")rawliteral" +
-                  String(!curUseF ? " selected" : "") + R"rawliteral(>Celsius (°C)</option>
-<option value="F")rawliteral" +
-                  String(curUseF ? " selected" : "") + R"rawliteral(>Fahrenheit (°F)</option>
+<option value="C")rawliteral" + String(!curUseF ? " selected" : "") + R"rawliteral(>Celsius (°C)</option>
+<option value="F")rawliteral" + String(curUseF ? " selected" : "") + R"rawliteral(>Fahrenheit (°F)</option>
+</select>
+<label>Time Format</label>
+<select name="clock">
+<option value="24")rawliteral" + String(!curUse12h ? " selected" : "") + R"rawliteral(>24-Hour (14:30)</option>
+<option value="12")rawliteral" + String(curUse12h ? " selected" : "") + R"rawliteral(>12-Hour (2:30 PM)</option>
 </select>
 <label>Timezone Preset</label>
 <select id="tzPreset" onchange="document.getElementById('tz').value=this.value">
@@ -379,8 +495,7 @@ button{margin-top:18px;width:100%;padding:10px;background:#c62828;color:#fff;bor
 <option value="UTC0">UTC</option>
 </select>
 <label>POSIX Timezone String</label>
-<input id="tz" name="tz" required value=")rawliteral" +
-                  curTz + R"rawliteral(">
+<input id="tz" name="tz" required value=")rawliteral" + curTz + R"rawliteral(">
 <button type="submit">Save & Sync</button>
 </form></div></body></html>)rawliteral";
     server.send(200, "text/html; charset=utf-8", html);
@@ -389,12 +504,12 @@ button{margin-top:18px;width:100%;padding:10px;background:#c62828;color:#fff;bor
   server.on("/", HTTP_GET, handleRoot);
   server.onNotFound(handleRoot);
 
-  server.on("/save", HTTP_POST, [&]()
-            {
-    String newSsid = server.arg("ssid");
-    String newPass = server.arg("pass");
-    String newUnit = server.arg("unit");
-    String newTz   = server.arg("tz");
+  server.on("/save", HTTP_POST, [&]() {
+    String newSsid  = server.arg("ssid");
+    String newPass  = server.arg("pass");
+    String newUnit  = server.arg("unit");
+    String newClock = server.arg("clock");
+    String newTz    = server.arg("tz");
     newSsid.trim();
     newTz.trim();
 
@@ -405,12 +520,17 @@ button{margin-top:18px;width:100%;padding:10px;background:#c62828;color:#fff;bor
       prefs.putString("pass", newPass);
     }
     prefs.putBool("useF", newUnit == "F");
+    prefs.putBool("use12h", newClock == "12");
     prefs.putString("tz", newTz.length() > 0 ? newTz : DEFAULT_TZ_INFO);
     prefs.end();
 
-    server.send(200, "text/html", "<html><body><h2>Saved!</h2><p>Rebooting and syncing time...</p></body></html>");
+    lastNtpSyncEpoch = 0; // Force immediate NTP sync on reboot
+
+    server.send(200, "text/html; charset=utf-8",
+                "<html><body><h2>Saved!</h2><p>Rebooting and syncing time...</p></body></html>");
     delay(1200);
-    ESP.restart(); });
+    ESP.restart();
+  });
 
   server.begin();
   while (true)
@@ -422,26 +542,21 @@ button{margin-top:18px;width:100%;padding:10px;background:#c62828;color:#fff;bor
 }
 
 // ============================================================================
-// Landscape Dashboard Renderer (296 x 128)
-// ============================================================================
-// ============================================================================
 // Dashboard Renderer (Supports Landscape 296x128 & Portrait 128x296)
 // ============================================================================
 void drawDashboard(float tempC, float humidity, int batteryPercent, const struct tm &timeinfo)
 {
   const float currentVal = showHumidity ? humidity : formatTempUnit(tempC);
-  const char unitLetter = showHumidity ? '%' : (useFahrenheit ? 'F' : 'C');
+  const char unitLetter  = showHumidity ? '%' : (useFahrenheit ? 'F' : 'C');
 
-  // Compute 6-hour min/max in active mode (Temp in °C/°F or Humidity in %)
+  // Compute 6-hour min/max in active mode
   float minVal = currentVal;
   float maxVal = currentVal;
   for (uint16_t i = 0; i < historyCount; ++i)
   {
     float v = getHistoryValue(i);
-    if (v < minVal)
-      minVal = v;
-    if (v > maxVal)
-      maxVal = v;
+    if (v < minVal) minVal = v;
+    if (v > maxVal) maxVal = v;
   }
 
   // Delta over the past 1 hour (12 samples) or oldest available sample
@@ -457,15 +572,35 @@ void drawDashboard(float tempC, float humidity, int batteryPercent, const struct
     yAxisMax = yAxisMin + 2;
   }
 
-  // Format date & time strings
+// Format date, rounded hh:m0/hh:m5 time & optional AM/PM strings
   char dateBuf[24];
   char timeBuf[8];
+  char ampmBuf[4] = "";
   if (timeValid)
   {
     strftime(dateBuf, sizeof(dateBuf), "%A, %b %d", &timeinfo);
     for (char *p = dateBuf; *p; ++p)
       *p = toupper(*p);
-    strftime(timeBuf, sizeof(timeBuf), "%H:%M", &timeinfo);
+
+    // Offset by +2m30s (150s) and floor to nearest 5 min so error spans +2:30 -> 0 -> -2:30
+    struct tm tmCopy = timeinfo;
+    time_t centeredEpoch = mktime(&tmCopy) + 150;
+    struct tm roundedTm;
+    localtime_r(&centeredEpoch, &roundedTm);
+    int roundedMin = (roundedTm.tm_min / 5) * 5;
+
+    if (use12Hour)
+    {
+      int hr12 = roundedTm.tm_hour % 12;
+      if (hr12 == 0)
+        hr12 = 12;
+      snprintf(timeBuf, sizeof(timeBuf), "%d:%02d", hr12, roundedMin);
+      snprintf(ampmBuf, sizeof(ampmBuf), "%s", (roundedTm.tm_hour >= 12) ? "PM" : "AM");
+    }
+    else
+    {
+      snprintf(timeBuf, sizeof(timeBuf), "%02d:%02d", roundedTm.tm_hour, roundedMin);
+    }
   }
   else
   {
@@ -473,24 +608,17 @@ void drawDashboard(float tempC, float humidity, int batteryPercent, const struct
     snprintf(timeBuf, sizeof(timeBuf), "--:--");
   }
 
-  // Common formatted strings
   char batBuf[8];
-  if (batteryPercent < 0)
-    snprintf(batBuf, sizeof(batBuf), "--%%");
-  else
-    snprintf(batBuf, sizeof(batBuf), "%d%%", batteryPercent);
+  if (batteryPercent < 0) snprintf(batBuf, sizeof(batBuf), "--%%");
+  else snprintf(batBuf, sizeof(batBuf), "%d%%", batteryPercent);
 
   char valBuf[16];
-  if (currentVal >= 100.0f)
-    snprintf(valBuf, sizeof(valBuf), "%.0f", currentVal);
-  else
-    snprintf(valBuf, sizeof(valBuf), "%.1f", currentVal);
+  if (currentVal >= 100.0f) snprintf(valBuf, sizeof(valBuf), "%.0f", currentVal);
+  else snprintf(valBuf, sizeof(valBuf), "%.1f", currentVal);
 
   char subBuf[20];
-  if (showHumidity)
-    snprintf(subBuf, sizeof(subBuf), "TEMP %.1f%c", formatTempUnit(tempC), useFahrenheit ? 'F' : 'C');
-  else
-    snprintf(subBuf, sizeof(subBuf), "RH %.0f%%", humidity);
+  if (showHumidity) snprintf(subBuf, sizeof(subBuf), "TEMP %.1f%c", formatTempUnit(tempC), useFahrenheit ? 'F' : 'C');
+  else snprintf(subBuf, sizeof(subBuf), "RH %.0f%%", humidity);
 
   char axisMaxBuf[10], axisMinBuf[10];
   snprintf(axisMaxBuf, sizeof(axisMaxBuf), "%d%c", yAxisMax, unitLetter);
@@ -512,33 +640,40 @@ void drawDashboard(float tempC, float humidity, int batteryPercent, const struct
     uint16_t w, h;
 
 #if DISPLAY_PORTRAIT
-    // ========================================================================
-    // PORTRAIT MODE (128 x 296): Panel 1 Top (y: 0..138), Panel 2 Bottom (y: 148..295)
-    // ========================================================================
     const int16_t paneW = 128;
+    const int16_t clockY = 58;
 
-    // --- TOP PANEL ---
     display.setFont();
     display.setTextSize(1);
     display.getTextBounds(dateBuf, 0, 14, &x1, &y1, &w, &h);
-    display.setCursor(max(2, (paneW - (int)w) / 2), 12);
+    display.setCursor(max((int16_t)2, (int16_t)((paneW - (int16_t)w) / 2)), 12);
     display.print(dateBuf);
 
     display.setFont(&FreeSansBold18pt7b);
-    display.getTextBounds(timeBuf, 0, 60, &x1, &y1, &w, &h);
-    display.setCursor(max(2, (paneW - (int)w) / 2), 58);
+    display.getTextBounds(timeBuf, 0, clockY, &x1, &y1, &w, &h);
+    int16_t ampmW = (use12Hour && ampmBuf[0]) ? 15 : 0;
+    int16_t totalClockW = (int16_t)w + ampmW;
+    int16_t clockX = max((int16_t)2, (int16_t)((paneW - totalClockW) / 2));
+
+    display.setCursor(clockX, clockY);
     display.print(timeBuf);
 
-    // Top-panel internal divider
+    if (use12Hour && ampmBuf[0])
+    {
+      int16_t afterTimeX = display.getCursorX();
+      display.setFont();
+      display.setTextSize(1);
+      display.setCursor(afterTimeX + 3, clockY - 8);
+      display.print(ampmBuf);
+    }
+
     display.drawFastHLine(6, 72, 116, GxEPD_BLACK);
 
-    // Battery Icon + Percentage
     drawBatteryIcon(8, 82, batteryPercent);
     display.setFont(&FreeSansBold9pt7b);
     display.setCursor(4, 126);
     display.print(batBuf);
 
-    // Current Value + Unit + Trend Arrow (with guaranteed clearance)
     display.setFont(&FreeSansBold18pt7b);
     display.setCursor(32, 110);
     display.print(valBuf);
@@ -560,20 +695,17 @@ void drawDashboard(float tempC, float humidity, int batteryPercent, const struct
 
     drawTrendArrow(afterValX + 6, 103, deltaVal);
 
-    // Secondary metric sub-label
     display.setFont();
     display.setTextSize(1);
-    display.setCursor(54, 120);
+    display.setCursor(44, 122);
     display.print(subBuf);
 
-    // Panel 1 / Panel 2 Separator
     display.drawFastHLine(4, 140, 120, GxEPD_BLACK);
 
-    // --- BOTTOM PANEL (6h TREND) ---
     const int16_t plotX0 = 6;
     const int16_t plotY0 = 166;
-    const int16_t plotW = 92;
-    const int16_t plotH = 100;
+    const int16_t plotW  = 116;
+    const int16_t plotH  = 100;
     const int16_t plotX1 = plotX0 + plotW;
     const int16_t plotY1 = plotY0 + plotH;
 
@@ -581,21 +713,33 @@ void drawDashboard(float tempC, float humidity, int batteryPercent, const struct
     display.setTextSize(1);
     display.setCursor(plotX0, 150);
     display.print(showHumidity ? "6h RH TREND" : "6h TREND");
-
 #else
-    // ========================================================================
-    // LANDSCAPE MODE (296 x 128): Panel 1 Left (x: 0..136), Panel 2 Right (x: 146..295)
-    // ========================================================================
+    const int16_t paneW = 134;
+    const int16_t clockY = 54;
+
     display.setFont();
     display.setTextSize(1);
     display.getTextBounds(dateBuf, 0, 10, &x1, &y1, &w, &h);
-    display.setCursor(max(4, (134 - (int)w) / 2), 8);
+    display.setCursor(max((int16_t)4, (int16_t)((paneW - (int16_t)w) / 2)), 8);
     display.print(dateBuf);
 
     display.setFont(&FreeSansBold18pt7b);
-    display.getTextBounds(timeBuf, 0, 56, &x1, &y1, &w, &h);
-    display.setCursor(max(4, (134 - (int)w) / 2), 54);
+    display.getTextBounds(timeBuf, 0, clockY, &x1, &y1, &w, &h);
+    int16_t ampmW = (use12Hour && ampmBuf[0]) ? 15 : 0;
+    int16_t totalClockW = (int16_t)w + ampmW;
+    int16_t clockX = max((int16_t)4, (int16_t)((paneW - totalClockW) / 2));
+
+    display.setCursor(clockX, clockY);
     display.print(timeBuf);
+
+    if (use12Hour && ampmBuf[0])
+    {
+      int16_t afterTimeX = display.getCursorX();
+      display.setFont();
+      display.setTextSize(1);
+      display.setCursor(afterTimeX + 3, clockY - 8);
+      display.print(ampmBuf);
+    }
 
     display.drawFastHLine(8, 66, 120, GxEPD_BLACK);
 
@@ -633,8 +777,8 @@ void drawDashboard(float tempC, float humidity, int batteryPercent, const struct
 
     const int16_t plotX0 = 146;
     const int16_t plotY0 = 22;
-    const int16_t plotW = 112;
-    const int16_t plotH = 84;
+    const int16_t plotW  = 112;
+    const int16_t plotH  = 84;
     const int16_t plotX1 = plotX0 + plotW;
     const int16_t plotY1 = plotY0 + plotH;
 
@@ -644,13 +788,10 @@ void drawDashboard(float tempC, float humidity, int batteryPercent, const struct
     display.print(showHumidity ? "6h RH TREND" : "6h TREND");
 #endif
 
-    // ========================================================================
-    // SHARED CHART RENDERER (Uses plotX0, plotY0, plotW, plotH)
-    // ========================================================================
+    // Shared 3x3 dashed grid & axes
     display.drawFastVLine(plotX0, plotY0, plotH + 1, GxEPD_BLACK);
     display.drawFastHLine(plotX0, plotY1, plotW + 1, GxEPD_BLACK);
 
-    // 3x3 Dashed Grid Lines
     for (int i = 1; i <= 3; ++i)
     {
       int16_t gx = plotX0 + (plotW * i) / 3;
@@ -662,11 +803,19 @@ void drawDashboard(float tempC, float humidity, int batteryPercent, const struct
       drawDashedLine(plotX0, gy, plotX1, gy, GxEPD_BLACK);
     }
 
-    // Y-Axis Max & Min Labels on Right
+#if DISPLAY_PORTRAIT
+    int16_t maxW = (int16_t)strlen(axisMaxBuf) * 6;
+    int16_t minW = (int16_t)strlen(axisMinBuf) * 6;
+    display.setCursor(plotX1 - maxW - 3, plotY0 + 3);
+    display.print(axisMaxBuf);
+    display.setCursor(plotX1 - minW - 3, plotY1 - 10);
+    display.print(axisMinBuf);
+#else
     display.setCursor(plotX1 + 4, plotY0 - 3);
     display.print(axisMaxBuf);
     display.setCursor(plotX1 + 4, plotY1 - 6);
     display.print(axisMinBuf);
+#endif
 
     // Plot Trend Polyline in GxEPD_RED
     if (historyCount >= 2)
@@ -698,8 +847,6 @@ void drawDashboard(float tempC, float humidity, int batteryPercent, const struct
       display.fillCircle(plotX0, py, 3, GxEPD_RED);
     }
 
-    // Bottom Footer: Low / High & Delta
-// Bottom Footer: Low / High on line 1, Red Trend Delta on line 2
 #if DISPLAY_PORTRAIT
     display.setCursor(plotX0, 273);
     display.print(footerBuf);
@@ -714,7 +861,7 @@ void drawDashboard(float tempC, float humidity, int batteryPercent, const struct
     display.print(footerBuf);
 
     display.setTextColor(GxEPD_RED);
-    display.setCursor(258, 114);
+    display.setCursor(252, 114);
     display.print(deltaBuf);
 #endif
     display.setTextColor(GxEPD_BLACK);
@@ -772,8 +919,7 @@ void drawDashedLine(int16_t x0, int16_t y0, int16_t x1, int16_t y1, uint16_t col
     for (int16_t y = y0; y <= y1; y += 4)
     {
       display.drawPixel(x0, y, color);
-      if (y + 1 <= y1)
-        display.drawPixel(x0, y + 1, color);
+      if (y + 1 <= y1) display.drawPixel(x0, y + 1, color);
     }
   }
   else
@@ -781,8 +927,7 @@ void drawDashedLine(int16_t x0, int16_t y0, int16_t x1, int16_t y1, uint16_t col
     for (int16_t x = x0; x <= x1; x += 4)
     {
       display.drawPixel(x, y0, color);
-      if (x + 1 <= x1)
-        display.drawPixel(x + 1, y0, color);
+      if (x + 1 <= x1) display.drawPixel(x + 1, y0, color);
     }
   }
 }
@@ -810,8 +955,7 @@ void initSensor()
 
 bool readSensorData(float &tempC, float &humidity)
 {
-  if (!sensorOk || !sht4.read())
-    return false;
+  if (!sensorOk || !sht4.read()) return false;
   tempC = sht4.getTemperature();
   humidity = sht4.getHumidity();
   return true;
@@ -824,10 +968,8 @@ uint8_t lipoVoltsToPercent(float volts)
                                            3.78f, 3.80f, 3.84f, 3.86f, 3.89f, 3.92f, 3.98f, 4.05f};
   constexpr float percentTable[numPoints] = {0.0f, 1.8f, 3.3f, 5.0f, 10.0f, 20.0f, 25.0f, 30.0f,
                                              40.0f, 50.0f, 60.0f, 70.0f, 75.0f, 80.0f, 90.0f, 100.0f};
-  if (volts <= voltsTable[0])
-    return 0;
-  if (volts >= voltsTable[numPoints - 1])
-    return 100;
+  if (volts <= voltsTable[0]) return 0;
+  if (volts >= voltsTable[numPoints - 1]) return 100;
   for (uint8_t i = 0; i < numPoints - 1; ++i)
   {
     if (volts <= voltsTable[i + 1])
@@ -848,8 +990,7 @@ int readBatteryPercent()
   for (uint8_t i = 0; i < 8; ++i)
   {
     const int32_t sample = analogReadMilliVolts(BATTERY_ADC_PIN);
-    if (sample <= 0)
-      return -1;
+    if (sample <= 0) return -1;
     totalMillivolts += sample;
     delayMicroseconds(200);
   }
@@ -862,9 +1003,11 @@ uint64_t calculateSleepMicroseconds()
   struct tm timeinfo;
   if (timeValid && getLocalTime(&timeinfo, 50))
   {
-    uint32_t secIntoWindow = (timeinfo.tm_min % 5) * 60 + timeinfo.tm_sec;
-    uint32_t sleepSec = WAKE_INTERVAL_SEC - secIntoWindow;
-    if (sleepSec < 15)
+    // Target 2m30s (150s) past every 5-minute boundary so the 0-error crossing sits mid-interval
+    constexpr uint32_t targetOffsetSec = 150U;
+    uint32_t secInto5Min = (uint32_t)(timeinfo.tm_min % 5) * 60U + (uint32_t)timeinfo.tm_sec;
+    uint32_t sleepSec = (targetOffsetSec + WAKE_INTERVAL_SEC - secInto5Min) % WAKE_INTERVAL_SEC;
+    if (sleepSec < 15U)
     {
       sleepSec += WAKE_INTERVAL_SEC;
     }
