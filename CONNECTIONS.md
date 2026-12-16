@@ -6,8 +6,11 @@ A **battery-powered e-paper trend clock, thermometer, and hygrometer** using a S
 
 ### Key Features
 - ✅ Ultra-low power (~14 µA in deep sleep)
-- ✅ Five-minute sampling aligned to clock boundaries when time is synchronized
-- ✅ NTP clock synchronization over configured Wi-Fi
+- ✅ Five-minute sampling scheduled 2 minutes 30 seconds after each boundary when time is valid
+- ✅ DS3231 real-time clock with weekly NTP synchronization
+- ✅ Clock rounded to five-minute increments with a 2:30 offset
+- ✅ Selectable 12-hour or 24-hour clock display
+- ✅ Portrait (default) or landscape display layout
 - ✅ Button-toggle between temperature and humidity trend views
 - ✅ Configurable Celsius/Fahrenheit units and timezone
 - ✅ Six-hour trend history retained in ESP32 RTC memory across deep sleep
@@ -23,13 +26,16 @@ A **battery-powered e-paper trend clock, thermometer, and hygrometer** using a S
 |-----------|-------|-----------|-----|
 | **MCU** | Seeed XIAO ESP32S3 | — | 1 |
 | **Sensor** | SHT40 (I2C) | I2C | 1 |
+| **RTC** | DS3231 module with backup battery | Shared I2C bus | 1 |
 | **Display** | WeAct 2.9" red/black/white e-Paper 296×128 | SPI | 1 |
 | **Button** | Momentary Switch | GPIO (RTC) | 1 |
 | **Power** | 3.7V LiPo Battery | — | 1 |
 
-The current firmware uses the ESP32's internal clock and NTP synchronization.
-An external RTC module is planned, but is not installed or wired in this
-version.
+The DS3231 shares the SHT40's I2C bus on D4/D5. Install a backup battery in the
+RTC module so it retains time while the thermometer is powered off. The
+firmware stores UTC in the DS3231 and applies the configured timezone for
+display. If the RTC is unavailable or its time is invalid, Wi-Fi/NTP is used to
+set the clock when possible.
 
 ---
 
@@ -70,7 +76,17 @@ SHT40 Module
 └─ SCL      → XIAO D5 (GPIO6)  [I2C clock]
 ```
 
-### **2. E-Paper Display (SPI) - 6 Pins + Power**
+### **2. DS3231 Real-Time Clock (I2C)**
+```
+DS3231 RTC module (shares the SHT40 I2C bus)
+├─ VCC      → XIAO 3V3 (use a 3.3V-compatible module)
+├─ GND      → XIAO GND
+├─ SDA      → XIAO D4 (GPIO5)
+├─ SCL      → XIAO D5 (GPIO6)
+└─ Backup battery → RTC module battery holder
+```
+
+### **3. E-Paper Display (SPI) - 6 Pins + Power**
 ```
 WeAct 2.9" red/black/white E-Paper Display (296×128, 4-line SPI)
 ├─ VCC      → XIAO 3V3 (3.3V power)
@@ -83,7 +99,7 @@ WeAct 2.9" red/black/white E-Paper Display (296×128, 4-line SPI)
 └─ DIN      → XIAO D10 (GPIO9)  [SPI MOSI]
 ```
 
-### **3. Button (Wake Interrupt) - 2 Pins**
+### **4. Button (Wake Interrupt) - 2 Pins**
 ```
 Momentary Push Button
 ├─ One side → XIAO D9 (GPIO8)  [RTC-capable GPIO]
@@ -92,7 +108,7 @@ Momentary Push Button
    [Push button pulls GPIO8 low when pressed]
 ```
 
-### **4. Battery - 2 Pins**
+### **5. Battery - 2 Pins**
 ```
 3.7V LiPo Battery
 ├─ Positive → XIAO BAT+ (charging pad)
@@ -116,15 +132,20 @@ seconds, the firmware starts the open `Thermometer-Setup` access point. Connect
 to it and open `http://192.168.4.1` to save the Wi-Fi SSID/password, temperature
 units, and POSIX timezone. The device restarts after saving.
 
-During normal operation, Wi-Fi is used to synchronize the ESP32 clock with
-`pool.ntp.org` or `time.nist.gov` on cold boot, if the clock is invalid, and
-every six hours. Wi-Fi is then turned off. When synchronized, readings are
-scheduled on five-minute clock boundaries. If synchronization fails, the
-display reports `NO TIME SYNC` and the firmware still wakes on a five-minute
-timer.
+During normal operation, the firmware reads UTC from the DS3231 and applies the
+saved timezone. It synchronizes with `pool.ntp.org` or `time.nist.gov` if the
+RTC is missing, reports lost power, has an invalid date, or has not been
+synchronized for seven days. Successful NTP synchronization sets both the
+ESP32 system clock and DS3231; Wi-Fi is then turned off.
 
-The external RTC module planned for a future revision has no assigned pins in
-this wiring guide; do not connect one based on this document.
+The displayed clock is rounded to the nearest five-minute mark. The firmware
+adds 2 minutes 30 seconds before rounding down, keeping displayed time within
+about 2 minutes 30 seconds of RTC time. When the clock is valid, sensor wakes
+are scheduled for 2 minutes 30 seconds after each five-minute boundary. If no
+valid time is available from the RTC or NTP, the display shows `NO TIME SYNC`
+and the timer continues at five-minute intervals without the offset.
+
+The setup portal also lets you select 12-hour (AM/PM) or 24-hour clock format.
 
 ---
 
@@ -136,6 +157,10 @@ this wiring guide; do not connect one based on this document.
 | | GND | GND | Ground |
 | | SDA | D4 (GPIO5) | I2C Data |
 | | SCL | D5 (GPIO6) | I2C Clock |
+| **DS3231 RTC** | VCC | 3V3 | Power (module must support 3.3V) |
+| | GND | GND | Ground |
+| | SDA | D4 (GPIO5) | Shared I2C data |
+| | SCL | D5 (GPIO6) | Shared I2C clock |
 | **E-Paper** | VCC | 3V3 | Power |
 | | GND | GND | Ground |
 | | BUSY | D1 (GPIO2) | Busy signal |
@@ -160,10 +185,12 @@ Power Distribution
 
 3V3 Rail (from XIAO 3V3 output):
 ├─ SHT40 VCC
+├─ DS3231 VCC (if module supports 3.3V)
 └─ E-Paper VCC
 
 GND Rail (from XIAO GND):
 ├─ SHT40 GND
+├─ DS3231 GND
 ├─ E-Paper GND
 └─ Button (other side)
 
@@ -176,10 +203,10 @@ Battery (3.7V LiPo):
 
 ## Display and Button Operation
 
-The landscape display has the date and 24-hour clock at left, along with the
-battery indicator, selected sensor reading, trend arrow, and secondary
-measurement. At right, a red line graph shows up to six hours of the selected
-measurement, with low/high and roughly one-hour change values.
+The firmware supports portrait and landscape layouts; portrait is the default
+PlatformIO environment. Both layouts show the local date and clock, battery
+indicator, selected sensor reading, trend arrow, secondary measurement, and
+six-hour trend graph. The clock can use 12-hour (AM/PM) or 24-hour format.
 
 A short press of the D9-to-GND button toggles between temperature and humidity
 views. Hold it for at least 2.5 seconds to launch the Wi-Fi setup access point.
@@ -191,13 +218,16 @@ The firmware retains the selected view and trend samples through deep sleep.
 
 | State | Current | Duration |
 |-------|---------|----------|
-| Deep Sleep (RTC only) | ~14 µA | 5 minutes |
+| Deep Sleep | ~14 µA* | 5 minutes |
 | Active (read + display) | ~80 mA | ~15 seconds |
 | **Average (5 min cycle)** | ~20 µA | — |
 
 **Battery Life Estimate (3000 mAh LiPo):**
 - Theoretical: 3000 mAh / 20 µA ≈ 150,000 hours ≈ 17 years
 - Practical: 2–3 years (accounting for circuit inefficiencies and aging)
+
+*Approximate board-only estimate; the actual current depends on the DS3231
+module, its backup-cell circuitry, and the rest of the build.
 
 ---
 
@@ -213,7 +243,7 @@ Check Wake Cause
     ↓
 Load Wi-Fi, units, and timezone from NVS
     ↓
-Sync clock with NTP when needed
+Read UTC from DS3231; sync with NTP if missing, invalid, lost power, or due (weekly)
     ↓
 Initialize I2C + SPI
     ↓
@@ -229,7 +259,7 @@ E-Paper Hibernation
     ↓
 Configure RTC GPIO + Deep Sleep
     ├─ GPIO8 wake on button press
-    └─ Timer wake every 5 minutes (clock-aligned when synchronized)
+    └─ Timer wake every 5 minutes, 2m30 after the boundary when time is valid
     ↓
 esp_deep_sleep_start()
     ↓
@@ -249,8 +279,8 @@ boots. Short button toggles do not add duplicate samples once history exists.
 | D1 | GPIO2 | Output (SPI) | Display BUSY |
 | D2 | GPIO3 | Output (SPI) | Display RST |
 | D3 | GPIO4 | Output (SPI) | Display DC |
-| D4 | GPIO5 | I2C (SDA) | Sensor data |
-| D5 | GPIO6 | I2C (SCL) | Sensor clock |
+| D4 | GPIO5 | I2C (SDA) | SHT40 and DS3231 data |
+| D5 | GPIO6 | I2C (SCL) | SHT40 and DS3231 clock |
 | D7 | GPIO44 | Output (SPI) | Display CS |
 | D8 | GPIO7 | Output (SPI) | Display CLK |
 | D9 | GPIO8 | Input (RTC) | Button interrupt |
@@ -262,7 +292,7 @@ boots. Short button toggles do not add duplicate samples once history exists.
 
 1. **Button Placement**: Mount D9-to-GND button in an accessible location (e.g., top of enclosure)
 2. **I2C Pull-ups**: SHT40 bus may need 4.7kΩ pull-up resistors if sensor doesn't work
-3. **Display Orientation**: `setRotation(0)` uses portrait orientation with the connector at the bottom; use `setRotation(2)` for the opposite orientation
+3. **Display Orientation**: Build with the `portrait` environment (default) or `landscape` environment; firmware selects the matching display rotation
 4. **Enclosure**: Design around 296×128 display dimensions (68.5mm × 29mm)
 5. **Antenna Clearance**: Keep the XIAO ESP32S3 Wi-Fi antenna area clear for NTP synchronization and setup access point operation
 
