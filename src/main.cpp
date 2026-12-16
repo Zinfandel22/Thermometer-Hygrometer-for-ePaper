@@ -16,7 +16,7 @@
 #include <esp_sleep.h>
 #include <esp_attr.h>
 #include <driver/gpio.h>
-#include <driver/rtc_io.h>
+#include <driver/touch_sens.h>
 #include "board_config.h"
 
 #ifndef DISPLAY_PORTRAIT
@@ -31,6 +31,14 @@ RTC_DATA_ATTR uint16_t historyCount = 0;
 RTC_DATA_ATTR uint16_t historyHead = 0; // Points to next write index
 RTC_DATA_ATTR time_t lastNtpSyncEpoch = 0;
 RTC_DATA_ATTR bool timeValid = false;
+
+// ESP32-S3 native touch controller & channel handles (Channel 8 = GPIO8 = XIAO D9)
+touch_sensor_handle_t touchCtrl = nullptr;
+touch_channel_handle_t touchChan8 = nullptr;
+constexpr int TOUCH_CHANNEL_ID = 8; // Hardware TOUCH_PAD_NUM8 (GPIO8 / D9)
+constexpr uint32_t TOUCH_DELTA = 3000; // Tune to ~50% of (touched - untouched) raw delta
+
+RTC_DATA_ATTR touch_value_t touchThreshold = 0;
 
 bool sensorOk = false;
 bool rtcOk = false;
@@ -52,6 +60,8 @@ enum class ButtonAction
 };
 
 // Forward declarations
+bool isTouchPressed();
+void calibrateTouchThreshold();
 ButtonAction evaluateButtonPress();
 void initSensor();
 bool readSensorData(float &tempC, float &humidity);
@@ -86,31 +96,39 @@ void setup()
     }
   }
 
-  Serial.println("\n=== E-Paper Trend Clock & Thermometer/Hygrometer ===");
+touchSetConfig(500, TOUCH_VOLT_LIM_L_0V5, TOUCH_VOLT_LIM_H_1V7);
+  delay(50);
+  Serial.printf("Touch check -> D0(GPIO1)=%lu | D9(GPIO8)=%lu\n",
+                (unsigned long)touchRead(D0),
+                (unsigned long)touchRead(D9));
 
-  // Release RTC hold on D9 so standard digitalRead works immediately
-  rtc_gpio_deinit(BUTTON_WAKE_PIN);
-  pinMode(BUTTON_WAKE_PIN, INPUT_PULLUP);
+  Serial.println("\n=== E-Paper Trend Clock & Thermometer/Hygrometer ===");
 
   // Check wake cause
   uint32_t wakeup_causes = esp_sleep_get_wakeup_causes();
-  bool buttonWake = wakeup_causes & (1UL << ESP_SLEEP_WAKEUP_EXT0);
-  bool timerWake  = wakeup_causes & (1UL << ESP_SLEEP_WAKEUP_TIMER);
+  bool touchWake = wakeup_causes & (1UL << ESP_SLEEP_WAKEUP_TOUCHPAD);
+  bool timerWake = wakeup_causes & (1UL << ESP_SLEEP_WAKEUP_TIMER);
 
-  // Measure button duration immediately on button wake or cold boot
+  // Calibrate touch baseline only when untouched (cold boot or timer wake)
+  if (!touchWake || touchThreshold == 0)
+  {
+    calibrateTouchThreshold();
+  }
+
+  // Measure touch duration immediately on touch wake or if held during boot
   ButtonAction btnAction = ButtonAction::NONE;
-  if (buttonWake || digitalRead(BUTTON_WAKE_PIN) == LOW)
+  if (touchWake || isTouchPressed())
   {
     btnAction = evaluateButtonPress();
   }
 
   // Load saved Wi-Fi, Units, Clock Format & Timezone settings from NVS
   prefs.begin("thermo_cfg", true);
-  String ssid   = prefs.getString("ssid", "");
-  String pass   = prefs.getString("pass", "");
-  String tz     = prefs.getString("tz", DEFAULT_TZ_INFO);
+  String ssid = prefs.getString("ssid", "");
+  String pass = prefs.getString("pass", "");
+  String tz = prefs.getString("tz", DEFAULT_TZ_INFO);
   useFahrenheit = prefs.getBool("useF", false);
-  use12Hour     = prefs.getBool("use12h", false);
+  use12Hour = prefs.getBool("use12h", false);
   prefs.end();
 
   // Launch Wi-Fi Setup AP if unconfigured OR on D9 Long Press (>= 2.5s)
@@ -174,7 +192,30 @@ void setup()
     }
 
     struct tm timeinfo;
-    getLocalTime(&timeinfo, 100);
+    bool gotLocalTime = getLocalTime(&timeinfo, 100);
+    if (rtcOk)
+    {
+      DateTime rtcNow = rtc.now();
+      Serial.printf("RTC UTC: %04d-%02d-%02d %02d:%02d:%02d",
+                    rtcNow.year(), rtcNow.month(), rtcNow.day(),
+                    rtcNow.hour(), rtcNow.minute(), rtcNow.second());
+    }
+    else
+    {
+      Serial.print("RTC UTC: N/A");
+    }
+
+    if (gotLocalTime)
+    {
+      char localBuf[32];
+      strftime(localBuf, sizeof(localBuf), "%Y-%m-%d %H:%M:%S %Z", &timeinfo);
+      Serial.printf(" | Local: %s\n", localBuf);
+    }
+    else
+    {
+      Serial.println(" | Local: INVALID");
+    }
+
     const int batteryPercent = readBatteryPercent();
 
     SPI.begin(SPI_CLK_PIN, -1, SPI_DIN_PIN, SPI_CS_PIN);
@@ -198,26 +239,119 @@ void setup()
 
 void loop() {}
 
+bool initNativeTouch()
+{
+  if (touchCtrl != nullptr && touchChan8 != nullptr)
+  {
+    return true;
+  }
+
+  touch_sensor_sample_config_t sampleCfg[1] = {
+      TOUCH_SENSOR_V2_DEFAULT_SAMPLE_CONFIG(500, TOUCH_VOLT_LIM_L_0V5, TOUCH_VOLT_LIM_H_1V7)
+  };
+  touch_sensor_config_t ctrlCfg = TOUCH_SENSOR_DEFAULT_BASIC_CONFIG(1, sampleCfg);
+  if (touch_sensor_new_controller(&ctrlCfg, &touchCtrl) != ESP_OK)
+  {
+    Serial.println("ERROR: touch_sensor_new_controller failed");
+    return false;
+  }
+
+touch_channel_config_t chanCfg = {
+      .active_thresh = {0},
+      .charge_speed = TOUCH_CHARGE_SPEED_7,
+      .init_charge_volt = TOUCH_INIT_CHARGE_VOLT_DEFAULT,
+  };
+  
+  if (touch_sensor_new_channel(touchCtrl, TOUCH_CHANNEL_ID, &chanCfg, &touchChan8) != ESP_OK)
+  {
+    Serial.println("ERROR: touch_sensor_new_channel(8) failed");
+    return false;
+  }
+
+  if (touch_sensor_enable(touchCtrl) != ESP_OK)
+  {
+    Serial.println("ERROR: touch_sensor_enable failed");
+    return false;
+  }
+
+  touch_sensor_start_continuous_scanning(touchCtrl);
+  delay(30);
+  return true;
+}
+
+uint32_t readRawTouchChannel8()
+{
+  if (!initNativeTouch())
+  {
+    return 0;
+  }
+  uint32_t rawData[1] = {0};
+  if (touch_channel_read_data(touchChan8, TOUCH_CHAN_DATA_TYPE_RAW, rawData) == ESP_OK)
+  {
+    return rawData[0];
+  }
+  return 0;
+}
+
+bool isTouchPressed()
+{
+  if (touchThreshold == 0)
+  {
+    return false;
+  }
+  return readRawTouchChannel8() > touchThreshold;
+}
+
+void calibrateTouchThreshold()
+{
+  if (!initNativeTouch())
+  {
+    return;
+  }
+
+  uint32_t sum = 0;
+  for (uint8_t i = 0; i < 8; ++i)
+  {
+    sum += readRawTouchChannel8();
+    delay(10);
+  }
+  const uint32_t baseline = sum / 8U;
+  touchThreshold = baseline + TOUCH_DELTA;
+  Serial.printf("Native Touch Ch8 calibrated: baseline=%lu, threshold=%lu\n",
+                (unsigned long)baseline, (unsigned long)touchThreshold);
+}
 // ============================================================================
 // Button Press Classifier (Short < 2.5s vs Long >= 2.5s)
 // ============================================================================
 ButtonAction evaluateButtonPress()
 {
   const unsigned long pressStart = millis();
-  delay(25); // Debounce
-  if (digitalRead(BUTTON_WAKE_PIN) != LOW)
+  const uint32_t releaseThresh = (touchThreshold > (TOUCH_DELTA / 4U))
+                                     ? (touchThreshold - (TOUCH_DELTA / 4U))
+                                     : touchThreshold;
+
+  delay(40); // Capacitive touch debounce
+  uint32_t rawNow = readRawTouchChannel8();
+  Serial.printf("Touch wake: raw=%lu (thresh=%lu)\n",
+                (unsigned long)rawNow, (unsigned long)touchThreshold);
+
+  if (rawNow <= releaseThresh)
   {
     return ButtonAction::SHORT_PRESS;
   }
 
-  while (digitalRead(BUTTON_WAKE_PIN) == LOW)
+  while (readRawTouchChannel8() > releaseThresh)
   {
     if (millis() - pressStart >= LONG_PRESS_MS)
     {
+      Serial.printf("Touch classified: LONG_PRESS (%lu ms, raw=%lu)\n",
+                    millis() - pressStart, (unsigned long)readRawTouchChannel8());
       return ButtonAction::LONG_PRESS;
     }
-    delay(10);
+    delay(20);
   }
+
+  Serial.printf("Touch classified: SHORT_PRESS (%lu ms)\n", millis() - pressStart);
   return ButtonAction::SHORT_PRESS;
 }
 
@@ -232,7 +366,7 @@ float formatTempUnit(float tempC)
 void pushHistorySample(float tempC, float humidity)
 {
   tempHistoryC[historyHead] = tempC;
-  humHistory[historyHead]   = humidity;
+  humHistory[historyHead] = humidity;
   historyHead = (historyHead + 1) % TREND_SAMPLES;
   if (historyCount < TREND_SAMPLES)
   {
@@ -449,11 +583,12 @@ void runConfigPortal()
 
   WebServer server(80);
 
-  auto handleRoot = [&]() {
+  auto handleRoot = [&]()
+  {
     prefs.begin("thermo_cfg", true);
     String curSsid = prefs.getString("ssid", "");
-    String curTz   = prefs.getString("tz", DEFAULT_TZ_INFO);
-    bool curUseF   = prefs.getBool("useF", false);
+    String curTz = prefs.getString("tz", DEFAULT_TZ_INFO);
+    bool curUseF = prefs.getBool("useF", false);
     bool curUse12h = prefs.getBool("use12h", false);
     prefs.end();
 
@@ -470,18 +605,23 @@ button{margin-top:18px;width:100%;padding:10px;background:#c62828;color:#fff;bor
 <h2>E-Paper Thermometer Setup</h2>
 <form method="POST" action="/save">
 <label>Wi-Fi SSID</label>
-<input name="ssid" required value=")rawliteral" + curSsid + R"rawliteral(">
+<input name="ssid" required value=")rawliteral" +
+                  curSsid + R"rawliteral(">
 <label>Wi-Fi Password (leave blank to keep existing)</label>
 <input name="pass" type="password">
 <label>Temperature Units</label>
 <select name="unit">
-<option value="C")rawliteral" + String(!curUseF ? " selected" : "") + R"rawliteral(>Celsius (°C)</option>
-<option value="F")rawliteral" + String(curUseF ? " selected" : "") + R"rawliteral(>Fahrenheit (°F)</option>
+<option value="C")rawliteral" +
+                  String(!curUseF ? " selected" : "") + R"rawliteral(>Celsius (°C)</option>
+<option value="F")rawliteral" +
+                  String(curUseF ? " selected" : "") + R"rawliteral(>Fahrenheit (°F)</option>
 </select>
 <label>Time Format</label>
 <select name="clock">
-<option value="24")rawliteral" + String(!curUse12h ? " selected" : "") + R"rawliteral(>24-Hour (14:30)</option>
-<option value="12")rawliteral" + String(curUse12h ? " selected" : "") + R"rawliteral(>12-Hour (2:30 PM)</option>
+<option value="24")rawliteral" +
+                  String(!curUse12h ? " selected" : "") + R"rawliteral(>24-Hour (14:30)</option>
+<option value="12")rawliteral" +
+                  String(curUse12h ? " selected" : "") + R"rawliteral(>12-Hour (2:30 PM)</option>
 </select>
 <label>Timezone Preset</label>
 <select id="tzPreset" onchange="document.getElementById('tz').value=this.value">
@@ -495,7 +635,8 @@ button{margin-top:18px;width:100%;padding:10px;background:#c62828;color:#fff;bor
 <option value="UTC0">UTC</option>
 </select>
 <label>POSIX Timezone String</label>
-<input id="tz" name="tz" required value=")rawliteral" + curTz + R"rawliteral(">
+<input id="tz" name="tz" required value=")rawliteral" +
+                  curTz + R"rawliteral(">
 <button type="submit">Save & Sync</button>
 </form></div></body></html>)rawliteral";
     server.send(200, "text/html; charset=utf-8", html);
@@ -504,7 +645,8 @@ button{margin-top:18px;width:100%;padding:10px;background:#c62828;color:#fff;bor
   server.on("/", HTTP_GET, handleRoot);
   server.onNotFound(handleRoot);
 
-  server.on("/save", HTTP_POST, [&]() {
+  server.on("/save", HTTP_POST, [&]()
+            {
     String newSsid  = server.arg("ssid");
     String newPass  = server.arg("pass");
     String newUnit  = server.arg("unit");
@@ -529,8 +671,7 @@ button{margin-top:18px;width:100%;padding:10px;background:#c62828;color:#fff;bor
     server.send(200, "text/html; charset=utf-8",
                 "<html><body><h2>Saved!</h2><p>Rebooting and syncing time...</p></body></html>");
     delay(1200);
-    ESP.restart();
-  });
+    ESP.restart(); });
 
   server.begin();
   while (true)
@@ -547,7 +688,7 @@ button{margin-top:18px;width:100%;padding:10px;background:#c62828;color:#fff;bor
 void drawDashboard(float tempC, float humidity, int batteryPercent, const struct tm &timeinfo)
 {
   const float currentVal = showHumidity ? humidity : formatTempUnit(tempC);
-  const char unitLetter  = showHumidity ? '%' : (useFahrenheit ? 'F' : 'C');
+  const char unitLetter = showHumidity ? '%' : (useFahrenheit ? 'F' : 'C');
 
   // Compute 6-hour min/max in active mode
   float minVal = currentVal;
@@ -555,8 +696,10 @@ void drawDashboard(float tempC, float humidity, int batteryPercent, const struct
   for (uint16_t i = 0; i < historyCount; ++i)
   {
     float v = getHistoryValue(i);
-    if (v < minVal) minVal = v;
-    if (v > maxVal) maxVal = v;
+    if (v < minVal)
+      minVal = v;
+    if (v > maxVal)
+      maxVal = v;
   }
 
   // Delta over the past 1 hour (12 samples) or oldest available sample
@@ -572,7 +715,7 @@ void drawDashboard(float tempC, float humidity, int batteryPercent, const struct
     yAxisMax = yAxisMin + 2;
   }
 
-// Format date, rounded hh:m0/hh:m5 time & optional AM/PM strings
+  // Format date, rounded hh:m0/hh:m5 time & optional AM/PM strings
   char dateBuf[24];
   char timeBuf[8];
   char ampmBuf[4] = "";
@@ -584,7 +727,7 @@ void drawDashboard(float tempC, float humidity, int batteryPercent, const struct
 
     // Offset by +2m30s (150s) and floor to nearest 5 min so error spans +2:30 -> 0 -> -2:30
     struct tm tmCopy = timeinfo;
-    time_t centeredEpoch = mktime(&tmCopy) + 150;
+    time_t centeredEpoch = mktime(&tmCopy) + 155;
     struct tm roundedTm;
     localtime_r(&centeredEpoch, &roundedTm);
     int roundedMin = (roundedTm.tm_min / 5) * 5;
@@ -609,16 +752,22 @@ void drawDashboard(float tempC, float humidity, int batteryPercent, const struct
   }
 
   char batBuf[8];
-  if (batteryPercent < 0) snprintf(batBuf, sizeof(batBuf), "--%%");
-  else snprintf(batBuf, sizeof(batBuf), "%d%%", batteryPercent);
+  if (batteryPercent < 0)
+    snprintf(batBuf, sizeof(batBuf), "--%%");
+  else
+    snprintf(batBuf, sizeof(batBuf), "%d%%", batteryPercent);
 
   char valBuf[16];
-  if (currentVal >= 100.0f) snprintf(valBuf, sizeof(valBuf), "%.0f", currentVal);
-  else snprintf(valBuf, sizeof(valBuf), "%.1f", currentVal);
+  if (currentVal >= 100.0f)
+    snprintf(valBuf, sizeof(valBuf), "%.0f", currentVal);
+  else
+    snprintf(valBuf, sizeof(valBuf), "%.1f", currentVal);
 
   char subBuf[20];
-  if (showHumidity) snprintf(subBuf, sizeof(subBuf), "TEMP %.1f%c", formatTempUnit(tempC), useFahrenheit ? 'F' : 'C');
-  else snprintf(subBuf, sizeof(subBuf), "RH %.0f%%", humidity);
+  if (showHumidity)
+    snprintf(subBuf, sizeof(subBuf), "TEMP %.1f%c", formatTempUnit(tempC), useFahrenheit ? 'F' : 'C');
+  else
+    snprintf(subBuf, sizeof(subBuf), "RH %.0f%%", humidity);
 
   char axisMaxBuf[10], axisMinBuf[10];
   snprintf(axisMaxBuf, sizeof(axisMaxBuf), "%d%c", yAxisMax, unitLetter);
@@ -704,8 +853,8 @@ void drawDashboard(float tempC, float humidity, int batteryPercent, const struct
 
     const int16_t plotX0 = 6;
     const int16_t plotY0 = 166;
-    const int16_t plotW  = 116;
-    const int16_t plotH  = 100;
+    const int16_t plotW = 116;
+    const int16_t plotH = 100;
     const int16_t plotX1 = plotX0 + plotW;
     const int16_t plotY1 = plotY0 + plotH;
 
@@ -777,8 +926,8 @@ void drawDashboard(float tempC, float humidity, int batteryPercent, const struct
 
     const int16_t plotX0 = 146;
     const int16_t plotY0 = 22;
-    const int16_t plotW  = 112;
-    const int16_t plotH  = 84;
+    const int16_t plotW = 112;
+    const int16_t plotH = 84;
     const int16_t plotX1 = plotX0 + plotW;
     const int16_t plotY1 = plotY0 + plotH;
 
@@ -919,7 +1068,8 @@ void drawDashedLine(int16_t x0, int16_t y0, int16_t x1, int16_t y1, uint16_t col
     for (int16_t y = y0; y <= y1; y += 4)
     {
       display.drawPixel(x0, y, color);
-      if (y + 1 <= y1) display.drawPixel(x0, y + 1, color);
+      if (y + 1 <= y1)
+        display.drawPixel(x0, y + 1, color);
     }
   }
   else
@@ -927,7 +1077,8 @@ void drawDashedLine(int16_t x0, int16_t y0, int16_t x1, int16_t y1, uint16_t col
     for (int16_t x = x0; x <= x1; x += 4)
     {
       display.drawPixel(x, y0, color);
-      if (x + 1 <= x1) display.drawPixel(x + 1, y0, color);
+      if (x + 1 <= x1)
+        display.drawPixel(x + 1, y0, color);
     }
   }
 }
@@ -955,7 +1106,8 @@ void initSensor()
 
 bool readSensorData(float &tempC, float &humidity)
 {
-  if (!sensorOk || !sht4.read()) return false;
+  if (!sensorOk || !sht4.read())
+    return false;
   tempC = sht4.getTemperature();
   humidity = sht4.getHumidity();
   return true;
@@ -968,8 +1120,10 @@ uint8_t lipoVoltsToPercent(float volts)
                                            3.78f, 3.80f, 3.84f, 3.86f, 3.89f, 3.92f, 3.98f, 4.05f};
   constexpr float percentTable[numPoints] = {0.0f, 1.8f, 3.3f, 5.0f, 10.0f, 20.0f, 25.0f, 30.0f,
                                              40.0f, 50.0f, 60.0f, 70.0f, 75.0f, 80.0f, 90.0f, 100.0f};
-  if (volts <= voltsTable[0]) return 0;
-  if (volts >= voltsTable[numPoints - 1]) return 100;
+  if (volts <= voltsTable[0])
+    return 0;
+  if (volts >= voltsTable[numPoints - 1])
+    return 100;
   for (uint8_t i = 0; i < numPoints - 1; ++i)
   {
     if (volts <= voltsTable[i + 1])
@@ -990,7 +1144,8 @@ int readBatteryPercent()
   for (uint8_t i = 0; i < 8; ++i)
   {
     const int32_t sample = analogReadMilliVolts(BATTERY_ADC_PIN);
-    if (sample <= 0) return -1;
+    if (sample <= 0)
+      return -1;
     totalMillivolts += sample;
     delayMicroseconds(200);
   }
@@ -1003,8 +1158,8 @@ uint64_t calculateSleepMicroseconds()
   struct tm timeinfo;
   if (timeValid && getLocalTime(&timeinfo, 50))
   {
-    // Target 2m30s (150s) past every 5-minute boundary so the 0-error crossing sits mid-interval
-    constexpr uint32_t targetOffsetSec = 150U;
+    // Target 2m32s (152s) past every 5-minute boundary to absorb early wake jitter
+    constexpr uint32_t targetOffsetSec = 152U;
     uint32_t secInto5Min = (uint32_t)(timeinfo.tm_min % 5) * 60U + (uint32_t)timeinfo.tm_sec;
     uint32_t sleepSec = (targetOffsetSec + WAKE_INTERVAL_SEC - secInto5Min) % WAKE_INTERVAL_SEC;
     if (sleepSec < 15U)
@@ -1018,11 +1173,23 @@ uint64_t calculateSleepMicroseconds()
 
 void setupSleep(uint64_t sleepUs)
 {
-  rtc_gpio_init(BUTTON_WAKE_PIN);
-  rtc_gpio_set_direction(BUTTON_WAKE_PIN, RTC_GPIO_MODE_INPUT_ONLY);
-  rtc_gpio_pullup_en(BUTTON_WAKE_PIN);
-  rtc_gpio_pulldown_dis(BUTTON_WAKE_PIN);
+  if (touchCtrl != nullptr && touchChan8 != nullptr && touchThreshold > 0)
+  {
+    touch_sensor_stop_continuous_scanning(touchCtrl);
+    touch_sensor_disable(touchCtrl);
 
-  esp_sleep_enable_ext0_wakeup(BUTTON_WAKE_PIN, 0);
+    touch_channel_config_t chanCfg = {
+        .active_thresh = {touchThreshold},
+        .charge_speed = TOUCH_CHARGE_SPEED_7,
+        .init_charge_volt = TOUCH_INIT_CHARGE_VOLT_DEFAULT,
+    };
+    touch_sensor_reconfig_channel(touchChan8, &chanCfg);
+
+    touch_sleep_config_t sleepCfg = TOUCH_SENSOR_DEFAULT_DSLP_CONFIG();
+    touch_sensor_config_sleep_wakeup(touchCtrl, &sleepCfg);
+    touch_sensor_enable(touchCtrl);
+    touch_sensor_start_continuous_scanning(touchCtrl);
+  }
+
   esp_sleep_enable_timer_wakeup(sleepUs);
 }
