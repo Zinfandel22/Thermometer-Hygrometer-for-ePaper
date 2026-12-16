@@ -50,6 +50,12 @@ SHT40 (I2C):
   SDA → D4 (GPIO5)
   SCL → D5 (GPIO6)
 
+DS3231 RTC (shared I2C):
+  VCC → 3V3
+  GND → GND
+  SDA → D4 (GPIO5)
+  SCL → D5 (GPIO6)
+
 E-Paper Display (SPI):
   VCC → 3V3
   GND → GND
@@ -101,9 +107,9 @@ filter capacitor affect battery life and measurement accuracy.
 The portal starts automatically if no SSID is saved, or when D9 is held for at
 least 2.5 seconds. Join the open Wi-Fi network `Thermometer-Setup` and visit
 `http://192.168.4.1` to enter the Wi-Fi SSID/password, temperature units, and
-POSIX timezone. Saving settings restarts the device so it can synchronize time.
-The firmware attempts station-mode Wi-Fi only for NTP synchronization, then
-turns Wi-Fi off again.
+POSIX timezone, and 12-hour or 24-hour clock format. Saving settings restarts
+the device so it can synchronize time. The firmware attempts station-mode
+Wi-Fi only for NTP synchronization, then turns Wi-Fi off again.
 
 ### Key Files
 
