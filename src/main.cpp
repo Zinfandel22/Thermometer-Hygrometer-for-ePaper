@@ -36,7 +36,7 @@ RTC_DATA_ATTR bool timeValid = false;
 touch_sensor_handle_t touchCtrl = nullptr;
 touch_channel_handle_t touchChan8 = nullptr;
 constexpr int TOUCH_CHANNEL_ID = 8; // Hardware TOUCH_PAD_NUM8 (GPIO8 / D9)
-constexpr uint32_t TOUCH_DELTA = 3000; // Tune to ~50% of (touched - untouched) raw delta
+constexpr uint32_t TOUCH_DELTA = 5000; // Tune to ~50% of (touched - untouched) raw delta
 
 RTC_DATA_ATTR touch_value_t touchThreshold = 0;
 
@@ -95,12 +95,6 @@ void setup()
       delay(10);
     }
   }
-
-touchSetConfig(500, TOUCH_VOLT_LIM_L_0V5, TOUCH_VOLT_LIM_H_1V7);
-  delay(50);
-  Serial.printf("Touch check -> D0(GPIO1)=%lu | D9(GPIO8)=%lu\n",
-                (unsigned long)touchRead(D0),
-                (unsigned long)touchRead(D9));
 
   Serial.println("\n=== E-Paper Trend Clock & Thermometer/Hygrometer ===");
 
@@ -317,7 +311,7 @@ void calibrateTouchThreshold()
   }
   const uint32_t baseline = sum / 8U;
   touchThreshold = baseline + TOUCH_DELTA;
-  Serial.printf("Native Touch Ch8 calibrated: baseline=%lu, threshold=%lu\n",
+  Serial.printf("Native Touch: baseline=%lu, threshold=%lu\n",
                 (unsigned long)baseline, (unsigned long)touchThreshold);
 }
 // ============================================================================
