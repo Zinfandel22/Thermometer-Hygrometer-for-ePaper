@@ -13,7 +13,7 @@ after each five-minute boundary, then returns to deep sleep.
 - **Five-minute displayed time** rounded with a 2:30 offset to center rounding error
 - **12-hour or 24-hour clock** and configurable timezone
 - **Six-hour temperature or humidity trend graph** with min/max and one-hour change
-- **Button-toggle temperature/humidity display** and configurable Celsius/Fahrenheit units
+- **Touch-toggle temperature/humidity display** and configurable Celsius/Fahrenheit units
 - **High-precision SHT40 sensor** for temperature and humidity
 - **Persistent settings** in ESP32 NVS and trend history in RTC memory across deep sleep
 - **Estimated battery percentage** from a 2:1 voltage divider
@@ -28,7 +28,7 @@ after each five-minute boundary, then returns to deep sleep.
 | **Sensor** | SHT40 | I2C | D4 (SDA), D5 (SCL) |
 | **RTC** | DS3231 | Shared I2C bus | D4 (SDA), D5 (SCL) |
 | **Display** | WeAct 2.9" red/black/white e-Paper 296×128 | SPI | D1 (BUSY), D2 (RST), D3 (DC), D7 (CS), D8 (CLK), D10 (DIN) |
-| **Button** | Momentary switch | GPIO (RTC) | D9 (GPIO8) → GND |
+| **Touch input** | Conductive touch pad | ESP32-S3 native capacitive touch | D9 (GPIO8, touch channel 8) |
 | **Battery monitor** | 2x 330k Equal-resistor voltage divider between b+, gnd and mid to D0 | ADC | D0 (GPIO1) |
 | **Power** | 3.7V LiPo | — | BAT+, BAT— |
 
@@ -66,25 +66,25 @@ E-Paper Display (SPI):
   CLK → D8 (GPIO7)
   DIN → D10 (GPIO9)
 
-Button:
-  One side → D9 (GPIO8)
-  Other side → GND
+Touch pad:
+  Conductive pad → D9 (GPIO8 / touch channel 8)
 
 Battery monitor (2:1 divider):
   BAT+ → resistor (330k) → D0 (GPIO1) → resistor (330k) → BAT−/GND
   2x 330k Ohm
 ```
 
-Move the button from D0 to D9 before installing the divider. Never connect BAT+
-directly to D0. The divider continuously draws current; its resistance and any
-filter capacitor affect battery life and measurement accuracy.
+Connect the touch pad only to D9, not to GND; no external touch module is
+required. Never connect BAT+ directly to D0. The divider continuously draws
+current; its resistance and any filter capacitor affect battery life and
+measurement accuracy.
 
 ## Software Architecture
 
 ### Main Flow
 
 1. **Boot/Wake**: Restore display mode and six-hour sample history from RTC
-   memory. A short D9 press switches between temperature and humidity; a press
+   memory. A short touch on D9 switches between temperature and humidity; a touch
    held for at least 2.5 seconds opens setup.
 2. **Time**: Load Wi-Fi credentials, units, clock format, and timezone from NVS.
    Read UTC from the DS3231 and apply the configured timezone. Try NTP
@@ -94,18 +94,18 @@ filter capacitor affect battery life and measurement accuracy.
    valid, schedule the next wake for 2 minutes 30 seconds after a five-minute
    boundary; otherwise use a five-minute timer.
 3. **Sensor and history**: Read the SHT40. Add samples on timer wakes and cold
-   boots; short button toggles do not duplicate samples once history exists.
+   boots; short touch toggles do not duplicate samples once history exists.
    The ring buffer holds up to 72 samples spanning six hours.
 4. **Display**: Draw the date/time, current reading, secondary measurement,
    battery level, trend arrow, and six-hour graph. A failed sensor read leaves
    the existing e-paper image untouched.
-5. **Sleep**: Configure D9 (GPIO8) as active-low EXT0 wake and enable the
+5. **Sleep**: Configure D9 (GPIO8) for capacitive touch wake and enable the
    boundary-aligned timer, then enter deep sleep.
 
 ### Wi-Fi Setup Portal
 
-The portal starts automatically if no SSID is saved, or when D9 is held for at
-least 2.5 seconds. Join the open Wi-Fi network `Thermometer-Setup` and visit
+The portal starts automatically if no SSID is saved, or when the D9 touch pad
+is held for at least 2.5 seconds. Join the open Wi-Fi network `Thermometer-Setup` and visit
 `http://192.168.4.1` to enter the Wi-Fi SSID/password, temperature units, and
 POSIX timezone, and 12-hour or 24-hour clock format. Saving settings restarts
 the device so it can synchronize time. The firmware attempts station-mode
@@ -140,7 +140,7 @@ centers the rounding error, keeping the displayed time within about 2 minutes
 30 seconds of the DS3231 time. When time is valid, the firmware also schedules
 sensor wakes for 2 minutes 30 seconds past each five-minute boundary.
 
-A short button press on D9 toggles the primary graph/readout between
+A short touch on D9 toggles the primary graph/readout between
 temperature and relative humidity. The setting is retained in RTC memory across
 deep sleep. Battery percentage is sampled when a valid sensor reading is
 available. Eight calibrated ADC readings are averaged and converted using an
@@ -256,12 +256,15 @@ ERROR: Could not find SHT40 sensor!
 **Reduce sensor precision:**
 - Change `sht4.setPrecision(SHT4X_MEDIUM_PRECISION)` in `main.cpp`
 
-### Button Not Waking
+### Touch Pad Not Waking
 
 **Check:**
-- GPIO8 continuity to GND when pressed
-- RTC GPIO configuration enabled (should be automatic)
-- A short press toggles the displayed trend; hold for at least 2.5 seconds to
+- The conductive pad is connected to D9 (GPIO8), not GND.
+- Leave the pad untouched during startup and timer wakes so the firmware can
+  calibrate its baseline. The threshold is 5% above the baseline; the serial
+  log reports the baseline and threshold. `TOUCH_THRESHOLD_PCT` in
+  `src/main.cpp` can be tuned for the assembled device.
+- A short touch toggles the displayed trend; hold for at least 2.5 seconds to
   start the Wi-Fi setup portal. The portal remains active until settings are
   saved and the device restarts.
 
