@@ -11,7 +11,7 @@ A **battery-powered e-paper trend clock, thermometer, and hygrometer** using a S
 - ✅ Clock rounded to five-minute increments with a 2:30 offset
 - ✅ Selectable 12-hour or 24-hour clock display
 - ✅ Portrait (default) or landscape display layout
-- ✅ Button-toggle between temperature and humidity trend views
+- ✅ Touch-toggle between temperature and humidity trend views
 - ✅ Configurable Celsius/Fahrenheit units and timezone
 - ✅ Six-hour trend history retained in ESP32 RTC memory across deep sleep
 - ✅ Wi-Fi setup portal for credentials and regional settings
@@ -28,7 +28,7 @@ A **battery-powered e-paper trend clock, thermometer, and hygrometer** using a S
 | **Sensor** | SHT40 (I2C) | I2C | 1 |
 | **RTC** | DS3231 module with backup battery | Shared I2C bus | 1 |
 | **Display** | WeAct 2.9" red/black/white e-Paper 296×128 | SPI | 1 |
-| **Button** | Momentary Switch | GPIO (RTC) | 1 |
+| **Touch input** | Conductive touch pad | ESP32-S3 native capacitive touch | 1 |
 | **Power** | 3.7V LiPo Battery | — | 1 |
 
 The DS3231 shares the SHT40's I2C bus on D4/D5. Install a backup battery in the
@@ -99,14 +99,14 @@ WeAct 2.9" red/black/white E-Paper Display (296×128, 4-line SPI)
 └─ DIN      → XIAO D10 (GPIO9)  [SPI MOSI]
 ```
 
-### **4. Button (Wake Interrupt) - 2 Pins**
+### **4. Touch Pad (Wake Input)**
 ```
-Momentary Push Button
-├─ One side → XIAO D9 (GPIO8)  [RTC-capable GPIO]
-└─ Other side → XIAO GND       [ground]
-   
-   [Push button pulls GPIO8 low when pressed]
+Conductive touch pad
+└─ Pad → XIAO D9 (GPIO8 / touch channel 8)
 ```
+
+Connect the pad only to D9, not to GND. The ESP32-S3 detects capacitance
+directly; no external touch module is required.
 
 ### **5. Battery - 2 Pins**
 ```
@@ -119,15 +119,15 @@ BAT+ → resistor → D0 (GPIO1) → equal-value resistor → BAT-/GND
 
    [Optional: Charge via USB-C on XIAO]
 ```
-Move the button to D9 before connecting the divider. Never connect BAT+ directly
-to D0. The divider continuously draws current, depending on resistor values.
+Never connect BAT+ directly to D0. The divider continuously draws current,
+depending on resistor values.
 
 ---
 
-## Wi-Fi, Time, and Button Setup
+## Wi-Fi, Time, and Touch Setup
 
 No additional radio hardware is required; Wi-Fi is built into the XIAO
-ESP32S3. On first startup, or after holding the D9 button for at least 2.5
+ESP32S3. On first startup, or after holding the D9 touch pad for at least 2.5
 seconds, the firmware starts the open `Thermometer-Setup` access point. Connect
 to it and open `http://192.168.4.1` to save the Wi-Fi SSID/password, temperature
 units, and POSIX timezone. The device restarts after saving.
@@ -169,8 +169,7 @@ The setup portal also lets you select 12-hour (AM/PM) or 24-hour clock format.
 | | CS | D7 (GPIO44) | Chip Select |
 | | CLK | D8 (GPIO7) | SPI Clock |
 | | DIN | D10 (GPIO9) | SPI MOSI |
-| **Button** | — | D9 (GPIO8) | Wake Interrupt |
-| | — | GND | Ground |
+| **Touch pad** | Pad | D9 (GPIO8) | Capacitive touch wake |
 | **Battery** | — | BAT+ | +3.7V |
 | | — | BAT- | Ground |
 | | Divider midpoint | D0 (GPIO1) | Battery voltage ADC |
@@ -191,8 +190,7 @@ Power Distribution
 GND Rail (from XIAO GND):
 ├─ SHT40 GND
 ├─ DS3231 GND
-├─ E-Paper GND
-└─ Button (other side)
+└─ E-Paper GND
 
 Battery (3.7V LiPo):
 ├─ Charges via USB-C (XIAO onboard charger)
@@ -201,16 +199,19 @@ Battery (3.7V LiPo):
 
 ---
 
-## Display and Button Operation
+## Display and Touch Operation
 
 The firmware supports portrait and landscape layouts; portrait is the default
 PlatformIO environment. Both layouts show the local date and clock, battery
 indicator, selected sensor reading, trend arrow, secondary measurement, and
 six-hour trend graph. The clock can use 12-hour (AM/PM) or 24-hour format.
 
-A short press of the D9-to-GND button toggles between temperature and humidity
+A short touch of the D9 pad toggles between temperature and humidity
 views. Hold it for at least 2.5 seconds to launch the Wi-Fi setup access point.
 The firmware retains the selected view and trend samples through deep sleep.
+Leave the pad untouched during startup and timer wakes so the firmware can
+calibrate its baseline. The touch threshold is 5% above that baseline and can
+be adjusted with `TOUCH_THRESHOLD_PCT` in `src/main.cpp`.
 
 ---
 
@@ -237,8 +238,8 @@ module, its backup-cell circuitry, and the rest of the build.
 Boot/Wake
     ↓
 Check Wake Cause
-    ├─ GPIO8 short press → Toggle temperature/humidity view
-    ├─ GPIO8 hold ≥2.5 s → Start setup access point
+    ├─ D9 short touch → Toggle temperature/humidity view
+    ├─ D9 touch held ≥2.5 s → Start setup access point
     └─ Timer (5 min) → Add sensor sample and update display
     ↓
 Load Wi-Fi, units, and timezone from NVS
@@ -257,8 +258,8 @@ Render date/time, readings, battery, and trend graph
     ↓
 E-Paper Hibernation
     ↓
-Configure RTC GPIO + Deep Sleep
-    ├─ GPIO8 wake on button press
+Configure touch wake + Deep Sleep
+    ├─ D9 wake on touch
     └─ Timer wake every 5 minutes, 2m30 after the boundary when time is valid
     ↓
 esp_deep_sleep_start()
@@ -267,7 +268,7 @@ esp_deep_sleep_start()
 ```
 
 History samples are added after valid sensor reads on timer wakes and cold
-boots. Short button toggles do not add duplicate samples once history exists.
+boots. Short touch toggles do not add duplicate samples once history exists.
 
 ---
 
@@ -283,14 +284,14 @@ boots. Short button toggles do not add duplicate samples once history exists.
 | D5 | GPIO6 | I2C (SCL) | SHT40 and DS3231 clock |
 | D7 | GPIO44 | Output (SPI) | Display CS |
 | D8 | GPIO7 | Output (SPI) | Display CLK |
-| D9 | GPIO8 | Input (RTC) | Button interrupt |
+| D9 | GPIO8 | Capacitive touch input | Touch pad and wake |
 | D10 | GPIO9 | Output (SPI) | Display DIN |
 
 ---
 
 ## Assembly Notes
 
-1. **Button Placement**: Mount D9-to-GND button in an accessible location (e.g., top of enclosure)
+1. **Touch Pad Placement**: Connect a conductive pad to D9 and mount it in an accessible location (e.g., top of enclosure)
 2. **I2C Pull-ups**: SHT40 bus may need 4.7kΩ pull-up resistors if sensor doesn't work
 3. **Display Orientation**: Build with the `portrait` environment (default) or `landscape` environment; firmware selects the matching display rotation
 4. **Enclosure**: Design around 296×128 display dimensions (68.5mm × 29mm)
