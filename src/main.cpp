@@ -36,9 +36,10 @@ RTC_DATA_ATTR bool timeValid = false;
 touch_sensor_handle_t touchCtrl = nullptr;
 touch_channel_handle_t touchChan8 = nullptr;
 constexpr int TOUCH_CHANNEL_ID = 8; // Hardware TOUCH_PAD_NUM8 (GPIO8 / D9)
-constexpr uint32_t TOUCH_DELTA = 5000; // Tune to ~50% of (touched - untouched) raw delta
-
+constexpr float TOUCH_THRESHOLD_PCT = 0.05f; // 5% above baseline (tune 0.03f - 0.10f on battery)
+RTC_DATA_ATTR uint32_t touchBaseline = 0;
 RTC_DATA_ATTR touch_value_t touchThreshold = 0;
+
 
 bool sensorOk = false;
 bool rtcOk = false;
@@ -296,55 +297,52 @@ bool isTouchPressed()
   return readRawTouchChannel8() > touchThreshold;
 }
 
-void calibrateTouchThreshold()
-{
-  if (!initNativeTouch())
-  {
+void calibrateTouchThreshold() {
+  if (!initNativeTouch()) {
     return;
   }
-
   uint32_t sum = 0;
-  for (uint8_t i = 0; i < 8; ++i)
-  {
+  for (uint8_t i = 0; i < 8; ++i) {
     sum += readRawTouchChannel8();
     delay(10);
   }
-  const uint32_t baseline = sum / 8U;
-  touchThreshold = baseline + TOUCH_DELTA;
-  Serial.printf("Native Touch: baseline=%lu, threshold=%lu\n",
-                (unsigned long)baseline, (unsigned long)touchThreshold);
+  touchBaseline = sum / 8U;
+  const uint32_t delta = (uint32_t)(touchBaseline * TOUCH_THRESHOLD_PCT);
+  touchThreshold = touchBaseline + (delta > 0 ? delta : 1);
+
+  Serial.printf("Native Touch: baseline=%lu, delta=%lu (%.1f%%), threshold=%lu\n",
+                (unsigned long)touchBaseline,
+                (unsigned long)delta,
+                TOUCH_THRESHOLD_PCT * 100.0f,
+                (unsigned long)touchThreshold);
 }
+
 // ============================================================================
 // Button Press Classifier (Short < 2.5s vs Long >= 2.5s)
 // ============================================================================
-ButtonAction evaluateButtonPress()
-{
+ButtonAction evaluateButtonPress() {
   const unsigned long pressStart = millis();
-  const uint32_t releaseThresh = (touchThreshold > (TOUCH_DELTA / 4U))
-                                     ? (touchThreshold - (TOUCH_DELTA / 4U))
-                                     : touchThreshold;
+  const uint32_t delta = (touchThreshold > touchBaseline) ? (touchThreshold - touchBaseline) : 0;
+  const uint32_t releaseThresh = touchBaseline + (uint32_t)(delta * 0.75f);
 
   delay(40); // Capacitive touch debounce
   uint32_t rawNow = readRawTouchChannel8();
-  Serial.printf("Touch wake: raw=%lu (thresh=%lu)\n",
-                (unsigned long)rawNow, (unsigned long)touchThreshold);
-
-  if (rawNow <= releaseThresh)
-  {
+  Serial.printf("Touch wake: raw=%lu (base=%lu, thresh=%lu, rel=%lu)\n",
+                (unsigned long)rawNow,
+                (unsigned long)touchBaseline,
+                (unsigned long)touchThreshold,
+                (unsigned long)releaseThresh);
+  if (rawNow <= releaseThresh) {
     return ButtonAction::SHORT_PRESS;
   }
-
-  while (readRawTouchChannel8() > releaseThresh)
-  {
-    if (millis() - pressStart >= LONG_PRESS_MS)
-    {
+  while (readRawTouchChannel8() > releaseThresh) {
+    if (millis() - pressStart >= LONG_PRESS_MS) {
       Serial.printf("Touch classified: LONG_PRESS (%lu ms, raw=%lu)\n",
                     millis() - pressStart, (unsigned long)readRawTouchChannel8());
       return ButtonAction::LONG_PRESS;
     }
     delay(20);
   }
-
   Serial.printf("Touch classified: SHORT_PRESS (%lu ms)\n", millis() - pressStart);
   return ButtonAction::SHORT_PRESS;
 }
